@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+# Read one validated development setting without sourcing user JSON as shell code.
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+if not root.is_absolute():
+    root = Path.home() / ".config"
+path = Path(os.environ.get("VALERIE_HOSTS", root / "valerie/hosts.json"))
+try:
+    data = json.loads(path.read_text()) if path.exists() or "VALERIE_HOSTS" in os.environ else {}
+    dev = data.get("development", {})
+    if not isinstance(dev, dict):
+        raise ValueError("expected a development object")
+    field = sys.argv[1]
+    if field in ("builder", "worker", "workspace"):
+        value = dev.get(field, "daily" if field == "workspace" else "")
+        if value != "" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value):
+            raise ValueError("expected an SSH alias or workspace name")
+        if field == "workspace" and value in ("", "agents", "landing", "old", "wt"):
+            raise ValueError("invalid workspace")
+    elif field == "deploy":
+        if type(dev.get(field, False)) is not bool:
+            raise ValueError("deploy must be boolean")
+        value = int(dev.get(field, False))
+    elif field == "reverse_port":
+        value = dev.get(field, 0)
+        if type(value) is not int or not 0 <= value <= 65535:
+            raise ValueError("invalid reverse port")
+    elif field == "demo_ip":
+        value = ipaddress.IPv4Address(dev.get(field, "127.0.0.1"))
+    elif field == "demo_clients":
+        value = ",".join(str(ipaddress.ip_address(ip)) for ip in dev.get(field, ["127.0.0.1"]))
+        if not value:
+            raise ValueError("demo_clients must contain at least one IP")
+    elif field == "hub":
+        value = data.get("desktop", {}).get("hub", "http://127.0.0.1:7900")
+    else:
+        raise ValueError("unknown setting")
+    print(value)
+except (OSError, ValueError, TypeError, IndexError, AttributeError) as error:
+    sys.exit(f"valerie: {path}: {error}")

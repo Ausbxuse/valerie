@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Build a portable, offline Nix binary cache of the local desktop for x86_64 Linux.
+# Copy the output directory intact. Its install script needs only Bash and Nix.
+set -euo pipefail
+[[ $# == 1 ]] || { echo "usage: scripts/local-cache NEW_DIRECTORY" >&2; exit 2; }
+mkdir "$1"
+out=$(cd "$1" && pwd -P)
+cd "$(dirname "$0")/.."
+nix_cmd=(nix --extra-experimental-features "nix-command flakes")
+app=$("${nix_cmd[@]}" build --no-link --print-out-paths .#local)
+# Content addresses let an ordinary user import the closure without changing daemon
+# trust, granting a third-party cache access or disabling signature checks.
+release=$("${nix_cmd[@]}" store make-content-addressed --json "$app" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["rewrites"][sys.argv[1]])' "$app")
+"${nix_cmd[@]}" copy --to "file://$out/cache?compression=zstd" "$release"
+cat > "$out/install" <<'INSTALL'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+nix_cmd=(nix --extra-experimental-features "nix-command flakes" --offline)
+INSTALL
+printf 'app=%q\n' "$release" >> "$out/install"
+cat >> "$out/install" <<'INSTALL'
+"${nix_cmd[@]}" copy --from "file://$PWD/cache" "$app"
+"${nix_cmd[@]}" profile add "$app"
+INSTALL
+chmod +x "$out/install"
+printf 'Offline installer ready at %s/install\n' "$out"

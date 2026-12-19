@@ -1,0 +1,33 @@
+# valerie-browser: the CEF (Chromium Embedded Framework) host process valerie
+# starts when a browser column opens. Its own workspace and lock: valerie's
+# workspace never links libcef, and its tests never need CEF.
+# Build: CEF_PATH must name a cef-rs style CEF directory (browser-host/cef.nix;
+# the flake's dev shell sets it). The crate version must match that CEF exactly.
+[package]
+name = "valerie-browser"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "valerie-browser"
+path = "src/main.rs"
+
+[dependencies]
+# cef-rs (MIT/Apache-2.0) over CEF's C API; CEF itself is BSD-3. Pinned exactly:
+# 151.3.0 is CEF 151.3.16, nixpkgs' cef-binary.
+cef = { version = "=151.3.0", default-features = false }
+cef-dll-sys = { version = "=151.3.0", default-features = false }
+browser-wire = { path = "../browser-wire" }
+# unshare + mount, to hide the discrete GPU's device nodes from Mesa (see hide_dgpu)
+libc = "0.2"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+strip = "debuginfo"

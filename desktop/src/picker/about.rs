@@ -1,0 +1,67 @@
+//! What each action does, in a line: the dim words of a palette row, iter-864's (its `KEYS`
+//! table's) as far as the action still does that.
+
+use crate::shell::keymap::Action;
+use crate::views::model::Op;
+
+pub fn about(action: Action) -> String {
+    use Action as A;
+    let words = match action {
+        A::Desk(n) => return format!("window {}", n + 1),
+        A::MoveDesk(n) => return format!("move the window to number {}", n + 1),
+        A::Session(0) => "host session 1, this machine: its last window",
+        A::Session(n) => return format!("host session {}: its last window", n + 1),
+        A::Views(Op::Set(1)) => "one column on screen",
+        A::Views(Op::Set(n)) => return format!("{n} columns on screen"),
+        A::Views(Op::Step(d)) if d > 0 => "one more column on screen at once (1 to 4 per window)",
+        A::Views(Op::Step(_)) => "one column fewer on screen at once; the focused column stays",
+        A::Views(Op::Next) => "the next arrangement of this many views (side by side, stacked …)",
+        A::ToggleAgent => "between the window's agent and the column used last",
+        A::AgentTerminal => "the agent column swaps its thread for the agent's own tmux pane",
+        A::NewTerminal => "a new column right of the focused one",
+        A::TerminalDrawer => "the terminal used last beside the focus, and back",
+        A::Browser => "the browser column (made if needed), and from it back",
+        A::Viewer => "the PDF preview of a typst / LaTeX buffer beside the editor",
+        A::Todo => "the todo column, and from it back",
+        A::Files => "the files of the window's folder, a column",
+        A::Close => "close the focused column",
+        A::Maximise => "maximise the focused column to the window, and back",
+        A::MoveLeft => "move the focused column left; the agent stays first",
+        A::MoveRight => "move the focused column right",
+        A::WidthPreset => "the focused column's width, ⅓ → ½ → ⅔",
+        A::Wider => "the focused column 10% wider",
+        A::Narrower => "the focused column 10% narrower",
+        A::DividerLeft => "the line between the focused column and its neighbour to the left",
+        A::DividerRight => "the line between the focused column and its neighbour to the right",
+        A::EqualSplit => "every column of the window back to an equal split",
+        A::FocusLeft => "nvim's split, else the column that way",
+        A::FocusRight => "nvim's split, else the column that way",
+        A::FocusPrevious => "the column focused before",
+        A::NextWindow => "the one below",
+        A::PrevWindow => "the one above",
+        A::DeskBefore => "the window shown before this one",
+        A::Overview => "every window, one row each, its columns as live previews",
+        A::Waiting => "the agent waiting for you; two or more: the inbox",
+        A::Origin => "back to where the Alt-o chain began",
+        A::NewDesk => "a new window in the focused column's folder with one shell",
+        A::ShellHost => "the hosts picker: a window whose shells run there",
+        A::NewEmptyDesk => "a new window at this one's root, no shell",
+        A::RenameWindow => "the rail tile, the bars and its tmux window",
+        A::WindowDir => "new terminals and agents start there; running shells stay",
+        A::CloseDesk => "close the window (refused while its agent works)",
+        A::GotoOpen => "windows, columns, agents, tabs, files and actions in one list",
+        A::PaletteOpen => "go to anything with > typed: every action by name",
+        A::AgentNav => "every agent by category; hjkl, i or / filters",
+        A::Peek => "the window's agent and its composer",
+        A::NewTask => "project, claude or codex, and its prompt",
+        A::KeysHelp => "the focused view's keys and every app chord",
+        A::SettingsOpen => "the settings sheet",
+        A::Emoji => "type a name, recent first; Enter types it where the keyboard was",
+        A::RestartNow => "restart into the installed build now; windows and drafts are kept",
+        A::ImportOld => "its windows, opened here",
+        A::PhoneSelection => "send the selected text to the phone",
+        A::PhoneClipboard => "send the clipboard to the phone",
+        A::PhoneFile => "send the focused column's file to the phone",
+    };
+    words.to_string()
+}

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Read-only: the agents' branch reader against every real transcript on the build host (~/.claude/projects):
+# lists sessions whose shown messages differ from reading every line. Target: only real rewinds.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+VALERIE_AGENT=${VALERIE_AGENT:-lead} scripts/build-host cargo run -q --release -p valerie-server --example branch_check "$@"

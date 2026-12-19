@@ -1,0 +1,4 @@
+target/
+result
+# Private per-machine settings belong in the user config directory.
+hosts.json

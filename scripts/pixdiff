@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Pixel parity with the old app: old (iter-864, private HOME) and new (demo world) shot at 1400x900 in one theme, cut into named crops, measured side by side.
+#   scripts/pixdiff [OUT]   OUT (default ~/.cache/valerie-pixdiff/<now>): old.png, new.png, table.txt
+#                           (per crop: % differing pixels, ground, ink box, key colours) and one
+#                           4x side-by-side PNG per crop (old left, new right)
+# VALERIE_SHOT_BIN: the new build to shoot (default: build this tree). VALERIE_THEME: light,
+# VALERIE_GLASS: off (defaults; the same for both).
+# Never ~/.local/state/valerie: the old app runs as scripts/walk old does; the new one on the demo.
+# Conversations: the old app's agents come from iter-864's hub over a copy of the demo world
+# (scripts/oldhub); each of CONV is opened the same way on both (Alt-p @name Enter) and shot.
+CONV="chat asks busy long"
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-$HOME/.cache/valerie-pixdiff/$(date +%Y%m%d-%H%M%S)}
+mkdir -p "$out"
+# Glass off: the old app's private HOME has none, and a headless screen has no wallpaper under it.
+export VALERIE_AGENT=${VALERIE_AGENT:-pixdiff} VALERIE_THEME=${VALERIE_THEME:-light} VALERIE_GLASS=${VALERIE_GLASS:-off}
+conv() {  # $1: old|new — each CONV agent opened from the picker and shot
+  local a
+  for a in $CONV; do
+    scripts/shot chord alt p > /dev/null; scripts/shot type "@$a" > /dev/null; sleep 1
+    scripts/shot key Return > /dev/null; sleep 2.5
+    cp "$(scripts/shot shot "pixdiff-$1-$a")" "$out/$1-$a.png"
+  done
+}
+hub=$(scripts/oldhub tunnel | tail -1)
+(
+  export VALERIE_WALK_HUB=$hub
+  eval "$(scripts/walk old-env 2> /dev/null)"
+  scripts/shot up > /dev/null
+  sleep 2.5; cp "$(scripts/shot shot pixdiff-old)" "$out/old.png"; conv old; scripts/shot down > /dev/null
+)
+scripts/shot up --demo > /dev/null
+sleep 2.5; cp "$(scripts/shot shot pixdiff-new)" "$out/new.png"; conv new; scripts/shot down > /dev/null
+rm -f "$out/table.txt"
+py() { nix-shell -p 'python3.withPackages(p: [p.pillow])' --run "python3 -I -W ignore scripts/pixdiff_crops.py $*"; }
+py "'$out/old.png' '$out/new.png' '$out'"
+for a in $CONV; do py "'$out/old-$a.png' '$out/new-$a.png' '$out' conv-$a-" | tail -n +3; done
+echo "pixdiff: $out"

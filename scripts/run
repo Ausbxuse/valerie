@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# The one command on the workstation: builds this working tree on the build host, (re)starts the build host's server when its
+# binary changed, and opens the desktop here. Extra arguments go to the desktop app;
+# `scripts/run --install` stops after installing (scripts/shot uses it).
+# With VALERIE_AGENT (an agent at work) it builds and installs that agent's own copy and never
+# touches the user's server: agents test against `scripts/shot up --demo`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# The last installed build back (the running app execs into it at its next pause).
+if [ "${1:-}" = --rollback ]; then
+  app=~/.local/share/valerie-new${VALERIE_AGENT:+/$VALERIE_AGENT}
+  [[ ${VALERIE_AGENT:-lead} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 2
+  [ -f $app/valerie.prev ] || { echo "no previous build to go back to"; exit 1; }
+  if [[ -n ${VALERIE_AGENT:-} ]]; then
+    printf %s "$(cat "$app/valerie.prev.build" 2>/dev/null || echo agent)" >"$app/valerie.build"
+  fi
+  cp --reflink=auto $app/valerie.prev $app/valerie.new && mv $app/valerie.new $app/valerie
+  echo "rolled back the app to the build before the last install"; exit 0
+fi
+builder=$(scripts/hosts builder)
+workspace=$(scripts/hosts workspace)
+deploy=$(scripts/hosts deploy)
+if [[ -z $builder ]]; then
+  if [[ -n ${VALERIE_AGENT:-} ]]; then
+    [[ $VALERIE_AGENT =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 2
+    app=$HOME/.local/share/valerie-new/$VALERIE_AGENT
+    mkdir -p "$app"
+    nix build .#local --out-link "$app/package"
+    ln -sfn "$app/package/bin/valerie" "$app/valerie"
+    [[ ${1:-} != --install ]] || exit 0
+    exec "$app/valerie" "$@"
+  fi
+  if [[ ${1:-} == --install ]]; then exec nix profile add .#local; fi
+  exec nix run .#local -- "$@"
+fi
+if [[ -z ${VALERIE_AGENT:-} && $deploy != 1 ]]; then
+  echo "scripts/run: remote deployment requires development.deploy=true. Use nix run .#local to run locally." >&2
+  exit 2
+fi
+worker=$(scripts/hosts worker)
+reverse_port=$(scripts/hosts reverse_port)
+build=src/public/valerie-${VALERIE_AGENT:-$workspace}/target/release
+# The build's marker in the system bar: the short hash, "+" for uncommitted edits.
+export VALERIE_BUILD=${VALERIE_BUILD:-$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo +)}
+features=()
+[[ -z ${VALERIE_AGENT:-} ]] || features=(--features valerie/live)
+scripts/build-host env VALERIE_BUILD="$VALERIE_BUILD" cargo build --release -p valerie-server -p valerie "${features[@]}"
+[ -n "${VALERIE_AGENT:-}" ] || ssh "$builder" "bash -s -- $workspace" <<'HUB'
+  set -e
+  new=src/public/valerie-$1/target/release/valerie-server; old=.local/state/valerie/valerie-server
+  mkdir -p .local/state/valerie
+  if ! cmp -s "$new" "$old"; then
+    if ! systemctl --user cat valerie-server >/dev/null 2>&1; then
+      echo "Install the valerie-server user service before deploying the hub" >&2
+      exit 1
+    fi
+    install -m755 "$new" "$old.new" && mv "$old.new" "$old"
+    systemctl --user restart valerie-server
+    echo "server: restarted with the new build"
+  fi
+  # `valerie send` and `valerie devices` in a shell on the build host: the app itself, for its command line.
+  cmp -s "${new%-server}" "${old%-server}" || { install -m755 "${new%-server}" "${old%-server}.new" && mv "${old%-server}.new" "${old%-server}"; }
+  ln -sfn "$HOME/${old%-server}" .local/bin/valerie
+HUB
+# An optional worker is reached via the build machine's SSH configuration.
+if [[ -z ${VALERIE_AGENT:-} && -n $worker ]]; then
+  ssh "$builder" "bash -s -- $workspace $worker" <<'WORKER'
+  set -eu
+  new=src/public/valerie-$1/target/release/valerie-server
+  bin=.local/bin/valerie-server
+  [ "$(sha256sum < "$new")" = "$(ssh "$2" "sha256sum < $bin 2>/dev/null || true")" ] && exit 0
+  scp -q "$new" "$2:$bin.new"
+  ssh "$2" 'set -e
+    bin=.local/bin/valerie-server
+    chmod 755 "$bin.new"
+    if ldd "$bin.new" | grep -q "not found"; then echo "worker: libraries missing" >&2; exit 1; fi
+    old=$(readlink -f "$bin")
+    for pid in $(pgrep -u "$(id -u)" -x valerie-server || true); do
+      [ "$(readlink "/proc/$pid/exe")" = "$old" ] || continue
+      kill "$pid"; timeout 5 tail --pid="$pid" -f /dev/null || true
+    done
+    mv "$bin.new" "$bin"
+    setsid nohup "$bin" > .cache/valerie-server.log 2>&1 < /dev/null &'
+  echo "worker $2: restarted with the new build"
+WORKER
+fi
+# Its own folder: ~/.local/state/valerie belongs to the daily app (valerie-old) until the switch.
+app=~/.local/share/valerie-new${VALERIE_AGENT:+/$VALERIE_AGENT}
+mkdir -p $app
+from="$builder:"
+if [[ $(hostname) == "$builder" ]]; then from=$HOME/; fi
+# A fresh agent usually shares almost every block with the previous one. Seed the private
+# side file, then verify against the build host just as for a warm install.
+base=
+if [[ -n ${VALERIE_AGENT:-} ]]; then
+  mkdir -p "$HOME/.cache/valerie-builds"
+  base=$HOME/.cache/valerie-builds/last-desktop
+fi
+changed=$(scripts/install-bin "$from$build/valerie" "$app/valerie" --backup "$base" "${VALERIE_AGENT:+$VALERIE_BUILD}")
+if [[ -n $base && -n $changed ]]; then
+  cp --reflink=auto "$app/valerie" "$base.$$" && mv -f "$base.$$" "$base"
+fi
+# The browser's CEF host, beside the app (where it looks): built on the build host (cached), copied here.
+# An agent's copy links the user's host (the same store path), so its browser steps run too.
+user=~/.local/share/valerie-new/valerie-browser
+# What the browser host and the launcher's environment are made from.
+key=$(cat flake.nix flake.lock package.nix browser-host/*.nix $(git ls-files browser-host browser-wire) 2>/dev/null | sha256sum | cut -c1-16)
+if [ -n "${VALERIE_AGENT:-}" ]; then
+  [ -e "$user" ] && [ ! -e $app/valerie-browser ] && ln -sfn "$(readlink "$user")" $app/valerie-browser
+# Asked of nix only when the flake or the browser's sources changed since the last install (~1.7 s).
+elif [ "$(cat $app/.browser-key 2>/dev/null)" != "$key" ] || [ ! -e $app/valerie-browser ]; then
+  host=$(ssh "$builder" "cd src/public/valerie-$workspace && nix build --no-link --print-out-paths .#valerie-browser" | tail -1)
+  if [ -n "$host" ] && [ "$(readlink $app/valerie-browser)" != "$host/bin/valerie-browser" ]; then
+    nix copy --no-check-sigs --from "ssh-ng://$builder" "$host" && ln -sfn "$host/bin/valerie-browser" $app/valerie-browser
+  fi
+  [ -n "$host" ] && echo "$key" > $app/.browser-key
+fi
+# This machine as a host (the build host can't open connections to the workstation): its own valerie-server on the
+# loopback only, a user service the app follows beside the build host's hub (desktop/src/local.rs), as
+# iter-864's `valerie setup` ran its local hub; restarted only when its binary changed. It also
+# collects what is sent to this machine from the build host's hub into the download folder (--collect).
+if [ -z "${VALERIE_AGENT:-}" ]; then
+  srv=$app/valerie-server unit=~/.config/systemd/user/valerie-local.service
+  installed=$(scripts/install-bin "$from$build/valerie-server" "$srv")
+  fresh=0; [[ -z $installed ]] || fresh=1
+  want=$(printf '[Unit]\nDescription=valerie-server for this machine'"'"'s agents (loopback only)\n\n[Service]\nExecStart=%s\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n' "$srv")
+  if [ "$(cat $unit 2>/dev/null)" != "$want" ]; then
+    mkdir -p ${unit%/*} && printf '%s\n' "$want" > $unit && systemctl --user daemon-reload; fresh=1
+  fi
+  systemctl --user enable -q valerie-local
+  if [ $fresh = 1 ]; then systemctl --user restart valerie-local; echo "local server: restarted"; fi
+  if ((reverse_port)); then
+    tunnel=$HOME/.config/systemd/user/valerie-tunnel-$builder.service
+    want=$(printf '[Unit]\nDescription=Valerie reverse SSH tunnel\nAfter=valerie-local.service\n\n[Service]\nExecStart=%s -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -R 127.0.0.1:%s:127.0.0.1:7900 %s\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n' "$(command -v ssh)" "$reverse_port" "$builder")
+    if [ "$(cat "$tunnel" 2>/dev/null)" != "$want" ]; then
+      printf '%s\n' "$want" > "$tunnel" && systemctl --user daemon-reload
+      systemctl --user enable -q "valerie-tunnel-$builder" && systemctl --user restart "valerie-tunnel-$builder"
+    fi
+  fi
+fi
+# The launcher's environment (gpui's libraries, the fonts), written once per install from the dev
+# shell (kept from garbage collection by its profile, dev-env): ~/.local/bin/valerie sources it
+# instead of evaluating the flake at every start (~0.8 s).
+if [ "$(cat $app/.env-key 2>/dev/null)" != "$key" ] || [ ! -s $app/env ]; then
+  profile=$app/dev-env
+  if [[ -n ${VALERIE_AGENT:-} ]]; then profile=$HOME/.cache/valerie-builds/shell-$key; fi
+  if [[ -s $profile.env && -e $profile && -n ${VALERIE_AGENT:-} ]]; then
+    cp "$profile.env" "$app/env.new"
+  else
+    nix develop .#tools --profile "$profile" -c sh -c 'printf "export LD_LIBRARY_PATH=%s VALERIE_FONT_DIRS=%s\\n" "$LD_LIBRARY_PATH" "$VALERIE_FONT_DIRS"' \
+      > "$app/env.new"
+    if [[ -n ${VALERIE_AGENT:-} ]]; then cp "$app/env.new" "$profile.env.$$" && mv "$profile.env.$$" "$profile.env"; fi
+  fi
+  mv "$app/env.new" "$app/env" && echo "$key" > "$app/.env-key"
+fi
+# The black-box smoke test of what was just installed, in the background on its own test screen
+# (one at a time, only with 8 GB free: the workstation is the user's laptop): ~/.local/state/valerie-new/smoke.log.
+st=~/.local/state/valerie-new
+if [ -z "${VALERIE_AGENT:-}" ] && [ "$(free -g | awk '/^Mem/{print $7}')" -ge 8 ] &&
+  ! kill -0 "$(cat $st/smoke.pid 2>/dev/null)" 2>/dev/null; then
+  VALERIE_SHOT_BIN=$app/valerie setsid scripts/smoke > $st/smoke.log 2>&1 < /dev/null &
+  echo $! > $st/smoke.pid
+fi
+[ "${1:-}" = --install ] && exit 0
+. $app/env && exec $app/valerie "$@"

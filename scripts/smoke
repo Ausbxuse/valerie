@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+# The black-box smoke test: the app exactly as the user starts it, judged only from outside.
+# `scripts/shot up --demo` (no agent argument, a fresh session file), then keys like a user; each
+# step passes on what shows outside the app: pixels at known places (no OCR), the server's stream,
+# a file a terminal command wrote, the app's log. Stable crops are compared with the approved ones
+# in ~/.cache/valerie-shots/smoke-approved/ (a missing one is saved and named). Waits are for a
+# condition, never fixed sleeps. VALERIE_AGENT defaults to "smoke" (never the user's session).
+#   scripts/smoke             run it; exit 1 on any failed step
+#   scripts/smoke --approve   take today's crops as the approved ones (look at them first)
+# VALERIE_SHOT_BIN runs another build (see scripts/shot).
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+if not os.environ.get("IN_NIX_SHELL"):
+    os.execvp("nix", ["nix", "develop", "-c", sys.argv[0], *sys.argv[1:]])
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from smoke_screen import (AGENT, BG, R, ROOT, Frame, approved, changed, fail, frame_png,  # noqa: E402
+                          T0, problems, say, shot, still, wait)
+from smoke_first import Slow, check_first_frames  # noqa: E402
+
+
+def tiles(f):
+    """The rail's tiles: runs of non-ground rows at x=12, at least 20 px tall."""
+    return [r for r in f.runs(4, 860, lambda y: max(f.at(12, y)) > 16) if r[1] - r[0] >= 20]
+
+
+def lit_tile(f):
+    """The index of the rail's lit tile (the shown window), or None."""
+    lit = [i for i, (a, b) in enumerate(tiles(f)) if max(f.at(12, (a + b) // 2)) > 150]
+    return lit[0] if len(lit) == 1 else None
+
+
+def agents(url):
+    """The server's agent list: the first `agents` event of its stream."""
+    with urllib.request.urlopen(f"{url}/agents", timeout=10) as r:
+        for line in r:
+            if line.startswith(b"data: ") and b'"type":"agents"' in line:
+                return json.loads(line[6:])["data"]
+    return []
+
+
+def follow(url, path, needle, found):
+    """Reads a server stream until `needle` passes, then sets `found`."""
+    try:
+        with urllib.request.urlopen(f"{url}{path}", timeout=30) as r:
+            for line in r:
+                if needle in line:
+                    found.set()
+                    return
+    except OSError:
+        pass
+
+
+def start():
+    session = Path.home() / f".local/state/valerie-new/{AGENT}/session.json"
+    shot("down")  # a running app writes its session as it quits
+    if session.exists():
+        session.rename(session.with_suffix(".json.smoke-saved"))
+    up = subprocess.run([str(ROOT / "scripts/demo"), "ensure"], cwd=ROOT, capture_output=True, text=True)
+    url = re.findall(r"http://[0-9.]+:[0-9]+", up.stdout)
+    if not url:
+        sys.exit(f"smoke: the demo didn't start: {up.stdout}{up.stderr}")
+    # The app alone talks to the demo through a line the sheets' step can slow.
+    slow = Slow(url[-1])
+    os.environ["VALERIE_SHOT_SERVER"] = slow.url
+    say(f"fresh session ({session}); scripts/shot up --demo")
+    shot("up", "--demo")
+    say(f"app up against {url[-1]}")
+    return session, url[-1], slow
+
+
+def check_rail(url):
+    want = agents(url)
+    say(f"server lists {len(want)} agents: {', '.join(a['name'] for a in want)}")
+    if wait(f"a rail tile for each of the {len(want)} agents", lambda f: len(tiles(f)) == len(want)):
+        say("rail: one tile per agent")
+    return want
+
+
+def check_column():
+    # An agent column: a conversation above its composer, not an empty column.
+    col = (21, 20, 24)
+    # The agent column is the window's left half (its shell is beside it).
+    if wait("a conversation in the agent column", lambda f: f.ink((80, 60, 690, 800), col) > 0.01
+            and f.ink((90, 822, 640, 852), BG) > 0.8):
+        say("agent column: a conversation above the composer")
+
+
+def check_status_bar():
+    def widget(f):
+        px = [f.at(x, y) for y in range(878, 894) for x in range(950, 1250)]
+        blue = any(b - r > 60 for r, _, b in px)
+        amber = any(r - b > 60 and g > 80 for r, g, b in px)
+        return blue and amber
+    if wait("the agents widget (blue working, amber asking) in the status bar", widget):
+        say("status bar: agents widget")
+
+
+# One kept-open connection (as scripts/build-host's): the terminal's file is polled over it.
+SSH = ["-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=300",
+       "-o", f"ControlPath={Path.home()}/.cache/valerie-ssh-%C"]
+
+
+BUILDER = subprocess.check_output([ROOT / "scripts/hosts", "builder"], text=True).strip()
+
+
+def term_said(out):
+    """What the terminal wrote: here, or on the build host when the window's shell runs on its agent's host."""
+    if out.exists():
+        return out.read_text()
+    if not BUILDER or BUILDER == os.uname().nodename:
+        return ""
+    got = subprocess.run(["ssh", *SSH, BUILDER, "cat", str(out)], capture_output=True, text=True)
+    return got.stdout
+
+
+def check_terminal():
+    out = Path(f"/tmp/valerie-smoke-term-{os.environ.get('VALERIE_AGENT', 'smoke')}")
+    out.unlink(missing_ok=True)
+    if BUILDER and BUILDER != os.uname().nodename:
+        subprocess.run(["ssh", *SSH, BUILDER, "rm", "-f", str(out)])
+    # A new column shows as one more block in the bottom bar's minimap.
+    before = still((560, 872, 840, 898))
+    # Alt-Shift-Space: always a new terminal (Alt-Space on a paired agent goes to the column used
+    # last, as iter-864's space_chord).
+    shot("chord", "alt+shift", "space")
+    if not wait("a new column after Alt-Shift-Space", lambda f: changed(f.crop(560, 872, 840, 898), before) > 0.01):
+        return
+    shot("type", f"echo smoke$((6*7)) $(tmux display -p '#S') > {out}")
+    shot("key", "Return")
+    end = time.monotonic() + 10
+    while time.monotonic() < end and not term_said(out).endswith("\n"):
+        time.sleep(0.2)
+    text = term_said(out).split()
+    if text[:1] != ["smoke42"]:
+        fail(f"the terminal never ran the command ({out}: {text})")
+    else:
+        say(f"terminal: ran a command (in tmux session {text[1]})")
+
+
+def check_todos():
+    shot("chord", "alt", "c")
+    # Four item rows (Tea, Call the bank, Water the plants, Milk) in the todo column.
+    lines = lambda f: f.runs(118, 205, lambda y: any(max(f.at(x, y)) > 90 for x in range(760, 860)))  # noqa: E731
+    f = wait("the sample todos after Alt-c", lambda f: len(lines(f)) == 4)
+    # The crop starts at the first item's tick circle, wherever the column glided to.
+    x = f and next((x for x in range(700, 1100) if max(f.at(x, 130)) > 90), None)
+    if f and x and approved("todos", f, (x - 4, 115, x + 236, 205)):
+        say("todos: the four sample items")
+
+
+def check_picker_typing():
+    """A burst must paint the whole query even when a cached shell is otherwise idle."""
+    # A unique miss keeps the sheet narrow and the result list stable. Take a reference
+    # with a separate caret movement, then repeat with no key after the final character.
+    prompt = (423, 127, 815, 162)
+    query = "/zzvalerietypingprobe"
+    shot("type", query)
+    shot("key", "Home")
+    shot("key", "End")
+    expected = still(prompt)
+    for _ in range(3):
+        shot("chord", "ctrl", "u")
+        if not wait("the picker query cleared", lambda f: f.crop(*prompt) != expected, 2):
+            return
+        shot("type", query)
+        if not wait("the complete picker query after rapid typing", lambda f: f.crop(*prompt) == expected, 2):
+            return
+    say("picker: all three typing bursts painted their final query")
+
+
+def check_picker():
+    box = (400, 140, 1000, 760)
+    before = still(box)
+    shot("chord", "alt", "p")
+    if not wait("the picker after Alt-p", lambda f: changed(f.crop(*box), before) > 0.03):
+        return
+    say("picker: open")
+    check_picker_typing()
+    shot("key", "Escape")
+    left = []
+    gone = lambda f: left.append(changed(f.crop(*box), before)) or left[-1] < 0.005  # noqa: E731
+    if wait("the picker gone after Esc", gone):
+        say(f"picker: closed by Esc ({left[-1]:.2%} of its box still differs)")
+    else:
+        say(f"picker: {left[-1]:.2%} of its box still differs after Esc")
+
+
+# Each sheet over the window (go to, palette, navigator, new task, settings): the rail and the
+# system bar keep their places under it (a sheet in the shell's flow squeezed them away). A dark
+# sheet over dark columns changes little but its text: any clear change counts. Not Alt-Tab: a
+# tapped Alt-Tab goes to the next window, as iter-864's.
+SHEETS = [("alt", "p"), ("ctrl+shift", "p"), ("alt", "apostrophe"), ("alt", "i"),
+          ("ctrl", "comma")]
+
+
+def check_sheets():
+    # the bar up to its live readouts: the network's comes and goes, sliding the agents' counts
+    rail, bar = (0, 40, 40, 860), (0, 872, 1000, 898)
+    sheet = (400, 140, 1000, 760)
+    for chord in SHEETS:
+        name = "+".join(chord)
+        before, mid = [still(rail), still(bar)], still(sheet)
+        shot("chord", *chord)
+        f = wait(f"the sheet after {name}", lambda f: changed(f.crop(*sheet), mid) > 0.005)
+        if f is None:
+            continue
+        moved = [changed(f.crop(*box), was) for box, was in zip((rail, bar), before)]
+        shot("key", "Escape")
+        still(bar)
+        if max(moved) > 0.02:
+            fail(f"{name}: the rail/bar moved under the sheet ({moved[0]:.1%}, {moved[1]:.1%})")
+        else:
+            say(f"{name}: rail and bar unchanged under the sheet")
+
+
+def check_stray_focus():
+    """Alt-s (the agent's terminal) then F1: the keys panel opens (a focus left on an undrawn
+    terminal once kept every chord from the window); Alt-s back to the thread."""
+    panel = (1040, 40, 1400, 860)
+    before = still(panel)
+    shot("chord", "alt", "s")
+    still(panel)
+    shot("key", "F1")
+    if wait("the keys panel after Alt-s, F1", lambda f: changed(f.crop(*panel), before) > 0.005):
+        say("Alt-s, F1: the keys panel opened")
+    shot("key", "F1")
+    shot("chord", "alt", "s")
+    still(panel)
+
+
+def check_window(names):
+    """Alt-w shows window 2; then the window of demo-chat (Alt-q…t by its place), its label checked."""
+    if wait("window 1 lit in the rail", lambda f: lit_tile(f) == 0) is None:
+        return False
+    shot("chord", "alt", "w")
+    if wait("window 2 lit in the rail after Alt-w", lambda f: lit_tile(f) == 1) is None:
+        return False
+    say("Alt-w: window 2 shown")
+    at = names.index("demo-chat")
+    shot("hover", "700", "450")  # the pointer off the bar, so the name's crop holds only the name
+    shot("chord", "alt", "qwert"[at])
+    if wait(f"window {at + 1} (demo-chat) lit", lambda f: lit_tile(f) == at) is None:
+        return False
+    # Its thread and label may still be loading: read once the screen holds still.
+    still((0, 0, 1400, 900))
+    # Never type into the wrong agent: the minimap's window name must be the approved one.
+    return approved("demo-chat-label", Frame(), (640, 877, 716, 896), need=True)
+
+
+def check_echo(url, chat):
+    word = f"smoke-{os.getpid()}"
+    found = threading.Event()
+    path = f"/agents/{chat['pid']}/stream"
+    threading.Thread(target=follow, args=(url, path, f"echo: {word}".encode(), found),
+                     daemon=True).start()
+    box = (420, 60, 1020, 800)
+    before = still(box)
+    shot("key", "i")  # a reply starts with i, from the thread's normal mode (iter-864)
+    shot("type", word)
+    shot("key", "Return")
+    if not found.wait(15):
+        fail(f"demo-chat's transcript never got the echo of {word!r}")
+        return
+    say(f"demo-chat: sent {word!r}, its echo is in the transcript")
+    if wait("the echo on screen", lambda f: changed(f.crop(*box), before) > 0.002):
+        say("demo-chat: the conversation grew on screen")
+
+
+def check_log():
+    log = (R / "app.log").read_text(errors="replace")
+    hits = [line for line in log.splitlines() if re.search(r"panic", line, re.I)]
+    if hits:
+        fail(f"the app log has a panic: {hits[0]} ({R / 'app.log'})")
+    else:
+        say(f"app log: no panic ({len(log.splitlines())} lines)")
+
+
+def main():
+    session, url, slow = start()
+    try:
+        listed = check_rail(url)
+        check_column()
+        check_status_bar()
+        check_terminal()
+        check_todos()
+        check_picker()
+        check_sheets()
+        check_first_frames([*SHEETS, ("alt", "o")], (400, 140, 1000, 760), slow)
+        check_stray_focus()
+        names = [a["name"] for a in listed]
+        if "demo-chat" not in names:
+            fail("the server lists no demo-chat")
+        elif check_window(names):
+            check_echo(url, listed[names.index("demo-chat")])
+        else:
+            say("skipped the echo: not sure demo-chat is shown")
+        check_log()
+    finally:
+        frame_png("smoke-last")
+        shot("down")
+        saved = session.with_suffix(".json.smoke-saved")
+        if saved.exists():
+            saved.rename(session)
+    took = time.monotonic() - T0
+    if problems:
+        print(f"smoke: FAILED ({len(problems)}) in {took:.0f} s:", *problems, sep="\n  ")
+        sys.exit(1)
+    print(f"smoke: ok in {took:.0f} s")
+
+
+main()

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# The app's cost, old app (iter-864) against new, measured alike on a 2560x1600@240 test screen with the demo: startup (process start to window drawn), memory (RSS, GPU-resident), CPU and GPU per second idle (30 s, focused, demo agents working) and scrolling (10 s). `scripts/power-probe new|old OUT` (the frame log of new in OUT/new/frames.log).
+# both: the same demo thread (demo-long), the same touchpad swipes, and per presented frame the
+# content's on-screen shift (scripts/framecap.py's captures, scripts/framemotion.py).
+#   scripts/smooth new|old OUT   start the app on a 2560x1600@240 test screen, run the swipes, keep
+#                                each one's capture and summary in OUT/<app>/ (the screen goes down after)
+#   scripts/smooth table OUT     old and new side by side, per swipe
+# new runs VALERIE_SHOT_BIN (default: this tree's build, as scripts/shot; on the build host give a built
+# binary); old runs iter-864
+# (VALERIE_OLD_BIN, default the workstation's ~/.local/share/valerie-latest/bin/valerie) on scripts/oldhub's
+# private hub (from the workstation through its tunnel). Runs on the build host or the workstation (their test screens).
+# SMOOTH_WARM=1 scrolls the whole thread through first (every row measured and drawn once).
+# Single runs vary by +-15 missed frames: compare three of each.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+[ -n "${IN_NIX_SHELL:-}" ] || exec nix develop .#tools -c "$0" "$@"  # VALERIE_WAYLAND_XML
+export VALERIE_AGENT=${VALERIE_AGENT:-smooth}
+which=${1:-}; out=${2:-}
+[ -n "$out" ] || { sed -n '2,14p' "$0"; exit 2; }
+py() {  # numpy and pywayland, from nixpkgs (the flake's shell has neither numpy nor screencopy)
+  nix shell --impure --expr 'let p = (builtins.getFlake "nixpkgs").legacyPackages.x86_64-linux;
+    in p.python3.withPackages (q: [q.numpy q.pywayland])' -c python3 -I "$@"
+}
+if [ "$which" = table ]; then py scripts/framemotion.py --table "$out"; exit; fi
+R=/tmp/valerie-shot-$USER-$VALERIE_AGENT; O=$out/$which; mkdir -p "$O"
+store() { nix build --no-link --print-out-paths "nixpkgs#$1" | head -1; }
+export VALERIE_SCREENCOPY_XML=$(store wlr-protocols)/share/wlr-protocols/unstable/wlr-screencopy-unstable-v1.xml
+export VALERIE_DMABUF_XML=$(store wayland-protocols)/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml
+export VALERIE_GBM=$(store libgbm)/lib/libgbm.so.1
+export VALERIE_SHOT_MODE='2560x1600@240Hz scale 2'
+# The old app as a link in the session's folder, so scripts/shot down (scripts/kill-ours) knows it.
+mkdir -p "$R"; ln -sfn "${VALERIE_OLD_BIN:-$HOME/.local/share/valerie-latest/bin/valerie}" "$R/valerie-old"
+up() {  # the app, fresh (no saved windows), on demo-long, sixth in the rail of both
+  case $which in
+    new) scripts/shot up --demo > /dev/null ;;
+    old) # iter-864 under a private HOME, pointed at the private hub only (as scripts/walk's old).
+      P=$HOME/.cache/valerie-smooth/old-home; rm -rf "$P"; mkdir -p "$P/.config/valerie"
+      printf '[server]\nurl = "http://127.0.0.1:9"\n[agent_hub]\nurl = "%s"\n' "$hub" > "$P/.config/valerie/config.toml"
+      printf '#!/bin/sh\nexport HOME=%s XDG_CONFIG_HOME=%s/.config XDG_STATE_HOME=%s/.local/state XDG_CACHE_HOME=%s/.cache XDG_DATA_HOME=%s/.local/share VALERIE_AGENT_HUB=%s\nunset CLAUDE_CONFIG_DIR CODEX_HOME VALKRIE_VAULT VAULT VALERIE_CONFIG\ncd "$HOME"\nexec %s "$@"\n' \
+        "$P" "$P" "$P" "$P" "$P" "$hub" "$R/valerie-old" > "$P/run-old"
+      chmod +x "$P/run-old"
+      VALERIE_SHOT_BIN=$P/run-old VALERIE_SERVER=http://127.0.0.1:9 scripts/shot up > /dev/null ;;
+  esac
+  sleep 2; scripts/shot click 27 224 > /dev/null; sleep 3
+}
+case $which in
+  new) ;;
+  old) if [ "$(hostname)" = "$builder" ]; then hub=http://127.0.0.1:$(scripts/oldhub up | tail -1)
+    else hub=$(scripts/oldhub tunnel | tail -1); fi ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
+esac
+trap 'scripts/shot down; [ "$which" = old ] && scripts/oldhub down' EXIT
+export XDG_RUNTIME_DIR=$R WAYLAND_DISPLAY=wayland-1
+# The frame log's lines (new: VALERIE_FRAME_LOG's file; old: valerie::frames in its stderr).
+busy() { awk '/^cpu /{print $2+$3+$4+$7+$8, $5+$6}' /proc/stat; }
+quiet() { local a b n=0; for i in $(seq 300); do a=$(busy); sleep 1; b=$(busy); set -- $a $b
+  if [ $(( ($3 - $1) * 100 / ($3 - $1 + $4 - $2 + 1) )) -lt 15 ]; then n=$((n+1)); else n=0; fi; [ $n -ge 3 ] && return 0; done; }
+export VALERIE_FRAME_LOG=$O/frames.log; : > "$O/frames.log"
+t0=$(date +%s%N); up; t1=$(date +%s%N)
+pid=$(cat "$R/app.pid")
+# startup: the process's own start to when shot's `up` returned (the window up and drawn), minus
+# up's fixed 5 s of settling (its sleep 2 and 3 after the click)
+st=$(awk '{print $22}' /proc/$pid/stat); hz=$(getconf CLK_TCK); boot=$(awk '/btime/{print $2}' /proc/stat)
+start_ns=$(( (boot * hz + st) * (1000000000 / hz) ))
+echo "$which startup: $(( (t1 - start_ns) / 1000000 - 5000 )) ms (process start to window drawn)"
+cpu() { awk '{print $14+$15}' /proc/$pid/stat; }
+gpu() { cat /proc/$pid/fdinfo/* 2>/dev/null | awk '/^drm-engine-render:|^drm-cycles-rcs:/{s+=$2} END{printf "%d", s}'; }
+measure() {  # NAME SECONDS [scroll]
+  quiet; local c0 g0 c1 g1; c0=$(cpu); g0=$(gpu)
+  if [ "${3:-}" = scroll ]; then end=$((SECONDS+$2)); while [ $SECONDS -lt $end ]; do scripts/shot swipe 320 400 -12 1000 120 >/dev/null; scripts/shot swipe 320 400 12 1000 120 >/dev/null; done; else sleep $2; fi
+  c1=$(cpu); g1=$(gpu)
+  echo "$which $1: cpu $(( (c1-c0)*10/$2 )) ms/s, gpu $(( (g1-g0)/$2 )) units/s"
+}
+measure idle 30
+echo "$which memory: rss $(awk '/VmRSS/{printf "%d", $2/1024}' /proc/$pid/status) MB, gpu-resident $(cat /proc/$pid/fdinfo/* 2>/dev/null | awk '/^drm-resident-(gtt|system0|vram0):/{s+=$2} END{printf "%d", s/1024}') MB"
+measure scroll 10 scroll

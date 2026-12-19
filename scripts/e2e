@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# The agents' round trip (list, open, send, reply) end to end on the build host, against a throwaway Haiku
+# agent only: it runs in a private tmux server, and the server under test serves only that tmux
+# server, so no real agent is reachable.
+# list → open → send from copy mode → its reply streams in; then 30 idle seconds with few wakeups.
+# Needs ~/valerie-e2e on the build host trusted once in Claude Code (the user does that, never this script).
+#   scripts/e2e            (from the workstation: syncs this tree to the build host and runs there)
+set -uo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+[ "$(hostname)" = "$builder" ] || exec scripts/build-host scripts/e2e
+cargo build -q --release -p valerie-server || exit 1
+dir=$HOME/valerie-e2e; sock=/tmp/valerie-e2e-$$; port=$((7910 + RANDOM % 80)); url=http://127.0.0.1:$port
+mkdir -p "$dir"
+fail() { echo "e2e: FAIL: $*"; exit 1; }
+tm() { env -u TMUX tmux -f /dev/null -S "$sock" "$@"; }
+cleanup() { tm kill-session -t e2e 2>/dev/null; [ -n "${server:-}" ] && kill "$server"; rm -f "$sock"; }
+trap cleanup EXIT
+tm new-session -d -s e2e -x 120 -y 40 -c "$dir" "claude --model haiku"
+target/release/valerie-server 127.0.0.1:$port --tmux-socket "$sock" & server=$!
+# The agent appears once Claude Code has written its session file.
+pid=$(timeout 60 curl -sN "$url/agents" | grep -m1 -o '"pid":[0-9]*' | cut -d: -f2) || true
+[ -n "$pid" ] || fail "the agent never showed up (is $dir trusted? $(tm capture-pane -p -t e2e | grep -m1 -i trust))"
+echo "e2e: listed agent $pid"
+timeout 120 curl -sN "$url/agents/$pid/stream" > /tmp/valerie-e2e-$$.events & stream=$!
+sleep 1
+tm copy-mode -t e2e   # the lost-Enter case: a pane left in copy mode
+code=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+  -d '{"text":"Reply with exactly the word PONG and nothing else."}' "$url/agents/$pid/send")
+[ "$code" = 204 ] || fail "send answered $code"
+echo "e2e: sent (204, confirmed in the transcript)"
+for _ in $(seq 60); do grep -q '"role":"assistant","text":"PONG' /tmp/valerie-e2e-$$.events && break; sleep 1; done
+grep -q '"role":"user","text":"Reply with exactly' /tmp/valerie-e2e-$$.events || fail "the prompt never streamed"
+grep -q '"role":"assistant","text":"PONG' /tmp/valerie-e2e-$$.events || fail "no PONG in the stream"
+echo "e2e: reply streamed live"
+kill $stream; rm -f /tmp/valerie-e2e-$$.events
+switches() { cat /proc/$server/task/*/status | awk '/voluntary_ctxt_switches/{n+=$2} END{print n}'; }
+a=$(switches); sleep 30; b=$(switches)
+[ $((b - a)) -le 30 ] || fail "server woke $((b - a)) times in 30 idle seconds"
+echo "e2e: server idle: $((b - a)) wakeups in 30 s"
+echo "e2e: ok"

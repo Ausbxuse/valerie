@@ -1,0 +1,11 @@
+if [[ -n $_valerie_user ]]; then ZDOTDIR=$_valerie_user; else unset ZDOTDIR; fi
+[[ -r ${ZDOTDIR:-$HOME}/.zshrc ]] && source ${ZDOTDIR:-$HOME}/.zshrc
+_valerie_user=${ZDOTDIR-}
+ZDOTDIR=$_valerie_zdot
+if [[ -n ${VALERIE_SHIM_BIN-} ]]; then
+  path=($VALERIE_SHIM_BIN ${path:#$VALERIE_SHIM_BIN})
+  export EDITOR=$VALERIE_SHIM_BIN/nvim VISUAL=$VALERIE_SHIM_BIN/nvim
+fi
+if [[ ! -o login ]]; then
+  if [[ -n $_valerie_user ]]; then ZDOTDIR=$_valerie_user; else unset ZDOTDIR; fi
+fi

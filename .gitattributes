@@ -1,0 +1,2 @@
+# Unified diffs mark blank context lines with a space.
+nix/gpui.patch whitespace=-blank-at-eol

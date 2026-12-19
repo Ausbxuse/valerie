@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# The old app's agents: iter-864's Python hub on the build host over a copy of this VALERIE_AGENT's demo world (its transcripts, stand-ins renamed "claude" on a private tmux), loopback only.
+#   scripts/oldhub up      (re)start it; prints the hub's the build host port   scripts/oldhub down   stop it
+#   scripts/oldhub tunnel  (on the workstation) up, then a private ssh tunnel to it; prints the local URL
+# Read-only toward everything real: its HOME, state and tmux live in /tmp/valerie-oldhub-<agent>;
+# no extra tmux servers scanned (AGENT_HUB_EXTRA_TMUX=""), never the user's hub or ~/.claude.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+AGENT=${VALERIE_AGENT:-lead}
+if [ "$(hostname)" != "$builder" ]; then
+  [ "${1:-}" = tunnel ] || exec scripts/build-host env VALERIE_AGENT="$AGENT" scripts/oldhub "$@"
+  port=$(scripts/build-host env VALERIE_AGENT="$AGENT" scripts/oldhub up | tail -1)
+  R=/tmp/valerie-oldhub-$USER-$AGENT; mkdir -p "$R"
+  [ -f "$R/ssh.pid" ] && scripts/kill-ours "$R/" "$(cat "$R/ssh.pid")" || true
+  local_port=$((port + 100))
+  VALERIE_OWNER=$R/ setsid ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:$local_port:127.0.0.1:$port" "$builder" \
+    > "$R/ssh.log" 2>&1 < /dev/null &
+  echo $! > "$R/ssh.pid"; sleep 1.5
+  echo "http://127.0.0.1:$local_port"; exit 0
+fi
+D=/tmp/valerie-demo-$AGENT; O=/tmp/valerie-oldhub-$AGENT; S=$O/tmux
+tm() { env -u TMUX tmux -f /dev/null -S "$S" "$@"; }
+down() {
+  # The hub by the port it listens on (nix-shell runs it under another PID than the one started).
+  if [ -f "$O/port" ]; then
+    for pid in $(ss -Hltnp "sport = :$(cat "$O/port")" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+      scripts/kill-ours "$O/" "$pid" || true
+    done
+  fi
+  if [ -S "$S" ]; then
+    pid=$(tm display -p '#{pid}' 2> /dev/null || true)
+    [ -n "$pid" ] && kill "$pid" 2> /dev/null || true
+  fi
+  rm -rf "$O"
+}
+up() {
+  scripts/demo ensure > /dev/null
+  down; mkdir -p "$O/bin" "$O/home"
+  cp -a "$D/home/.claude" "$O/home/"; rm -f "$O/home/.claude/sessions/"*.json
+  # The hub knows an agent by its pane's command name: bash, named claude.
+  ln -s "$(command -v bash)" "$O/bin/claude"
+  git -C ~/src/public/valerie-old archive iter-864 hub | tar -x -C "$O"
+  local first=1 name n=0 sid
+  for name in chat busy asks sub pick long; do
+    # The hub takes a session id only as a UUID: the transcript moves to one.
+    n=$((n + 1)); sid=00000000-0000-4000-8000-00000000000$n
+    mv "$O/home/.claude/projects/${D//[^a-zA-Z0-9]/-}-work-$name/${name}1.jsonl" \
+      "$O/home/.claude/projects/${D//[^a-zA-Z0-9]/-}-work-$name/$sid.jsonl"
+    # Claude Code's keys the hub reads a record by (message.role, cwd, uuid, timestamp).
+    python3 -I -c 'import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+with open(sys.argv[1], "w") as f:
+    for i, l in enumerate(lines):
+        r = json.loads(l)
+        if isinstance(r.get("message"), dict):
+            r["message"].setdefault("role", r["type"])
+        r.setdefault("cwd", sys.argv[2]); r.setdefault("uuid", "%08d-0000-4000-8000-000000000000" % i)
+        r.setdefault("timestamp", "2026-12-14T10:%02d:%02d.000Z" % (i // 60 % 60, i % 60))
+        f.write(json.dumps(r) + "\n")' "$O/home/.claude/projects/${D//[^a-zA-Z0-9]/-}-work-$name/$sid.jsonl" "$D/work/$name"
+    local cmd="D=$O/home/.claude NAME=demo-$name SID=$sid CWD=$D/work/$name DIR=$(printf %s "${D//[^a-zA-Z0-9]/-}-work-$name") $O/bin/claude $D/bin/demo-$name.sh"
+    if [ $first = 1 ]; then tm new-session -d -s demo -x 120 -y 30 -c "$D/work/$name" -n "demo-$name" "$cmd"; first=0
+    else tm new-window -d -t demo: -c "$D/work/$name" -n "demo-$name" "$cmd"; fi
+  done
+  sleep 1
+  # Claude Code's registry as the hub checks it: the process's start tick and its own window.
+  tm list-panes -a -F '#{pane_pid} #{window_id}' | while read -r pid win; do
+    f=$O/home/.claude/sessions/$pid.json; [ -f "$f" ] || continue
+    st=$(cut -d' ' -f22 "/proc/$pid/stat")
+    sed -i "s/\"procStart\":\"1\"/\"procStart\":\"$st\"/; s/\"tmux\":\"demo:@0\./\"tmux\":\"demo:$win./" "$f"
+  done
+  local port
+  for port in $(seq 8790 8839); do ss -ltnH "sport = :$port" | grep -q . || break; done
+  P=$O/home; echo "$port" > "$O/port"
+  ( cd "$O"; setsid env -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u TMUX_PANE HOME="$P" XDG_STATE_HOME="$P/.local/state" XDG_CONFIG_HOME="$P/.config" \
+      XDG_CACHE_HOME="$P/.cache" TMUX="$S,0,0" TMUX_TMPDIR="$O" AGENT_HUB_EXTRA_TMUX="" \
+      nix-shell -p 'python3.withPackages(p: [p.pillow p.websocket-client])' --run \
+      "exec python3 hub/server.py --port $port --state-dir $P/.local/state/agent-hub" \
+      > "$O/hub.log" 2>&1 < /dev/null & )
+  for _ in $(seq 60); do curl -s -o /dev/null -m 1 "http://127.0.0.1:$port/" && break; sleep 0.5; done
+  echo "$port"
+}
+case ${1:-} in
+  up) up ;;
+  down) down ;;
+  *) sed -n '2,6p' "$0"; exit 2 ;;
+esac

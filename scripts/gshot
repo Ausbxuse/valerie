@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Private GNOME Shell backend for scripts/shot. Only the isolated test bus can access its test
+# extension. Set SHOT_COMPOSITOR=gnome at startup. Subsequent calls detect the session automatically.
+set -euo pipefail
+R=${XDG_RUNTIME_DIR:?}
+[[ $R == /tmp/valerie-shot-"$USER"-* && -n ${VALERIE_AGENT:-} && -O $R && ! -L $R ]] || exit 2
+G=$R/gnome
+if [[ $1 == start ]]; then
+  export HOME=$G/home XDG_CONFIG_HOME=$G/config XDG_DATA_HOME=$G/data XDG_CACHE_HOME=$G/cache XDG_STATE_HOME=$G/state
+  unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
+  ext=$G/data/gnome-shell/extensions/preview@valerie
+  mkdir -p "$ext" "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+  echo '{"uuid":"preview@valerie","name":"Preview","description":"Private test driver","shell-version":["46","47","48","49","50","51"]}' > "$ext/metadata.json"
+  cat > "$ext/extension.js" <<'JS'
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class Preview extends Extension {
+  enable() { global.context.unsafe_mode = true; }
+  disable() { global.context.unsafe_mode = false; }
+}
+JS
+  export G
+  setsid dbus-run-session -- bash -ec '
+    printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$G/bus"
+    echo $$ > "$XDG_RUNTIME_DIR/gnome.pid"
+    gsettings set org.gnome.desktop.notifications show-banners false
+    gsettings set org.gnome.shell disable-user-extensions false
+    gsettings set org.gnome.shell enabled-extensions "[\"preview@valerie\"]"
+    gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+    exec gnome-shell --headless --wayland --no-x11 --virtual-monitor "${GSHOT_MODE:-1400x900@60}" --wayland-display wayland-1
+  ' > "$G/shell.log" 2>&1 < /dev/null &
+  for _ in {1..120}; do [[ -S $R/wayland-1 && -s $G/bus ]] && break; sleep .1; done
+fi
+[[ -s $G/bus && -S $R/wayland-1 ]] || { echo "no private GNOME display" >&2; exit 1; }
+export DBUS_SESSION_BUS_ADDRESS=$(cat "$G/bus")
+[[ -n $DBUS_SESSION_BUS_ADDRESS ]] || exit 1
+shell_js() {
+  local b result
+  b=$(printf %s "$1" | base64 -w0)
+  result=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.gnome.Shell.Eval "eval(new TextDecoder().decode(imports.gi.GLib.base64_decode(\"$b\")))")
+  [[ $result == "(true,"* ]] || { echo "$result" >&2; return 1; }
+  echo "$result"
+}
+case $1 in
+  start)
+    for _ in {1..100}; do shell_js 'global.context.unsafe_mode' 2>/dev/null | grep -q "'true'" && break; sleep .1; done
+    shell_js 'const C=imports.gi.Clutter, seat=C.get_default_backend().get_default_seat();
+      global.vptr=seat.create_virtual_device(C.InputDeviceType.POINTER_DEVICE);
+      global.vkbd=seat.create_virtual_device(C.InputDeviceType.KEYBOARD_DEVICE);
+      global.vptr.notify_absolute_motion(imports.gi.GLib.get_monotonic_time(),500,300); Main.overview.hide(); "ready"'
+    ;;
+  focus)
+    for _ in {1..80}; do
+      shell_js 'const w=global.display.list_all_windows().find(w=>w.get_wm_class()==="valerie");
+        if (w) { Main.overview.hide(); w.maximize(); w.activate(global.display.get_current_time_roundtrip()); } !!w' | grep -q "'true'" && exit 0
+      sleep .1
+    done
+    echo "GNOME: no Valerie window" >&2; exit 1 ;;
+  shot)
+    sleep "${VALERIE_SETTLE:-0.4}"
+    file=$G/shot-$$.png
+    gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
+      --method org.gnome.Shell.Screenshot.Screenshot false false "$file" >/dev/null
+    mv "$file" "$2"; echo "$2" ;;
+  key|chord|type)
+    keys=$(python3 -I - "$@" <<'PY'
+import sys,json
+cmd, *args = sys.argv[1:]
+mods = {"ctrl":"Control_L","alt":"Alt_L","shift":"Shift_L","super":"Super_L"}
+names = {"esc":"Escape","escape":"Escape","enter":"Return","return":"Return","space":"space","backspace":"BackSpace"}
+m = [mods[k] for k in args[0].lower().split("+")] if cmd=="chord" else []
+ks = list(args[-1]) if cmd=="type" else [args[-1]]
+print(json.dumps([[m,k if len(k)==1 else names.get(k.lower(), k.capitalize())] for k in ks]))
+PY
+)
+    shell_js "const C=imports.gi.Clutter, t=()=>imports.gi.GLib.get_monotonic_time();
+      const send=(s,v)=>global.vkbd.notify_keyval(t(),s,v);
+      for(const [mods,k] of $keys) {
+        const sym=k.length===1 ? C.unicode_to_keysym(k.codePointAt(0)) : C['KEY_'+k];
+        if(!sym) throw new Error('unknown key '+k);
+        if(/^[A-Z]$/.test(k)) mods.push('Shift_L');
+        for(const m of mods) send(C['KEY_'+m],1);
+        send(sym,1); send(sym,0);
+        for(const m of mods.reverse()) send(C['KEY_'+m],0);
+      } 'ok'" >/dev/null ;;
+  click|hover|scroll|hscroll)
+    [[ $2 =~ ^[0-9]+$ && $3 =~ ^[0-9]+$ && ${4:-0} =~ ^-?[0-9]+$ ]] || exit 2
+    shell_js "const p=global.vptr,t=()=>imports.gi.GLib.get_monotonic_time(); p.notify_absolute_motion(t(),$2,$3);
+      if('$1'==='click'){p.notify_button(t(),1,1);p.notify_button(t(),1,0);}
+      if('$1'.endsWith('scroll')) p.notify_scroll_continuous(t(),'$1'==='scroll'?0:${4:-0},'$1'==='scroll'?${4:-0}:0,0,0); 'ok'" >/dev/null ;;
+  *) echo "GNOME does not support $1" >&2; exit 2 ;;
+esac

@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Transfer changed blocks to a private side file, then atomically install verified changes only.
+# Unchanged bytes keep their inode so the live updater never restarts for a no-op build.
+set -euo pipefail
+src=$1 dest=$2
+tmp=$(mktemp "$dest.new.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+if [[ -f $dest ]]; then
+  cp --reflink=auto "$dest" "$tmp"
+elif [[ -f ${4:-} ]]; then
+  cp --reflink=auto "$4" "$tmp"
+fi
+rsync -z --checksum --compress-choice=zstd --inplace \
+  -e "ssh -o ControlMaster=auto -o ControlPath=$HOME/.cache/valerie-ssh-%C -o ControlPersist=300" \
+  "$src" "$tmp"
+[[ -s $tmp ]] || { echo "empty executable: $src" >&2; exit 1; }
+cmp -s "$tmp" "$dest" && exit 0
+if [[ ${3:-} == --backup && -f $dest ]]; then
+  cp --reflink=auto "$dest" "$tmp.prev"
+  mv "$tmp.prev" "$dest.prev"
+  if [[ -n ${5:-} ]]; then
+    printf %s "$(cat "$dest.build" 2>/dev/null || echo agent)" >"$dest.prev.build"
+  fi
+fi
+# Record the revision that produced this inode, before its watcher can restart it.
+if [[ -n ${5:-} ]]; then
+  printf %s "$5" >"$tmp.build"
+  mv "$tmp.build" "$dest.build"
+fi
+chmod 755 "$tmp"
+mv -f "$tmp" "$dest"
+echo changed

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# The test sessions' ssh (scripts/shot sets VALERIE_TERM_SSH to it): an nvim started on another host keeps its swap files, shada, sessions and undo in the demo world there (VALERIE_NVIM_THERE), never in the user's home; every other command passes as it is.
+set -euo pipefail
+d=${VALERIE_NVIM_THERE:?}; last=${*: -1}
+case $last in *"'nvim' '--embed'"*)
+  # only the plugins of the user's data folder
+  set -- "${@:1:$#-1}" "mkdir -p $d/data/nvim; ln -sfn ~/.local/share/nvim/site $d/data/nvim/site; export XDG_STATE_HOME=$d/state XDG_DATA_HOME=$d/data XDG_CACHE_HOME=$d/cache; $last" ;;
+esac
+exec ssh "$@"

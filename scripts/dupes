@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# Fails on duplicated code: a run of 8 or more normalized lines found in two places in the Rust
+# of desktop/, server/, proto/, browser-host/ and browser-wire/ (tests
+# and vendor/ ignored). Normalized: comments, blank lines, `use`/`import`/`package` lines and lone
+# brackets dropped, gpui Element method heads dropped, whitespace trimmed; names are kept, so only real copies match. A near-copy
+# is a bug: move it to one shared place and use it from both.
+#   scripts/dupes          list every duplicate; exit 1 when there is one
+#   scripts/dupes MIN      a different minimum run (lines)
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MIN = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+TREES = ["desktop", "server", "proto", "browser-host", "browser-wire"]
+SKIP = ("use ", "pub use ", "#[", "import ", "package ")
+TRIVIAL = re.compile(r"^[\s{}()\[\];,]*$")
+# gpui's Element trait makes every element spell out the same method heads and parameters; they
+# can't be shared, so they don't count (the bodies still do).
+TRAIT_HEADS = re.compile(r"^(fn (id|source_location|request_layout|prepaint|paint)\(.*|"
+                         r"\w+: Option<&(Global|Inspector)ElementId>,|&mut self,|None)$")
+
+
+def sources():
+    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", *TREES], cwd=ROOT,
+                         capture_output=True, text=True, check=True).stdout
+    for name in sorted(set(out.split())):
+        p = ROOT / name
+        test = "/tests/" in name or "/src/test/" in name or name.endswith(("_tests.rs", "Test.kt"))
+        if name.endswith((".rs", ".kt")) and not test and p.is_file():
+            yield name, p.read_text(errors="replace").splitlines()
+
+
+def normalized(lines, kt):
+    """(line number, text) of the lines that count, up to the file's test module."""
+    out = []
+    for n, line in enumerate(lines, 1):
+        if line.strip() == "#[cfg(test)]":
+            break
+        text = re.sub(r"//.*$", "", line).strip()
+        doc = kt and text.startswith(("/*", "*"))  # Kotlin's block comments
+        if not text or TRIVIAL.match(text) or text.startswith(SKIP) or doc or TRAIT_HEADS.match(text):
+            continue
+        out.append((n, re.sub(r"\s+", " ", text)))
+    return out
+
+
+def main():
+    files = {name: normalized(lines, name.endswith(".kt")) for name, lines in sources()}
+    seen = defaultdict(list)  # window of MIN lines -> [(file, index)]
+    for name, rows in files.items():
+        for i in range(len(rows) - MIN + 1):
+            seen[tuple(t for _, t in rows[i:i + MIN])].append((name, i))
+    # Grow each pair of matching windows into the longest common run, reported once.
+    pairs = set()
+    for places in seen.values():
+        for a in range(len(places)):
+            for b in range(a + 1, len(places)):
+                (fa, ia), (fb, ib) = places[a], places[b]
+                if fa == fb and abs(ia - ib) < MIN:
+                    continue  # one run overlapping itself
+                ra, rb = files[fa], files[fb]
+                while ia > 0 and ib > 0 and ra[ia - 1][1] == rb[ib - 1][1]:
+                    ia, ib = ia - 1, ib - 1
+                pairs.add((fa, ia, fb, ib))
+    groups = defaultdict(set)  # the run's text -> its places
+    for fa, ia, fb, ib in pairs:
+        ra, rb = files[fa], files[fb]
+        n = 0
+        while ia + n < len(ra) and ib + n < len(rb) and ra[ia + n][1] == rb[ib + n][1]:
+            n += 1
+        run = tuple(t for _, t in ra[ia:ia + n])
+        groups[run] |= {f"{fa}:{ra[ia][0]}-{ra[ia + n - 1][0]}", f"{fb}:{rb[ib][0]}-{rb[ib + n - 1][0]}"}
+    found = [f"{len(run)} lines in {len(places)} places ({run[0][:50]}): " + ", ".join(sorted(places))
+             for run, places in sorted(groups.items(), key=lambda g: -len(g[0]))]
+    for line in found:
+        print(f"dupes: {line}")
+    if found:
+        print(f"dupes: {len(found)} duplicated runs of >= {MIN} lines: share one copy")
+        sys.exit(1)
+    print(f"dupes: ok (no run of >= {MIN} normalized lines in two places)")
+
+
+main()

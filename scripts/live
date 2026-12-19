@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# Preview Rust dimensions in a running agent demo and inspect its painted bounds in logical pixels.
+#   scripts/live patch                              compile theme/size*.rs alone on the build host
+#   scripts/live tweak STRIP_GAP=16 BAR_H=30         temporary logical px, no build
+#   scripts/live reset | list | geom [--grep RE | --gap A B | --inset OUTER INNER]
+#   scripts/live patch --shot NAME                   capture after the matching paint
+import argparse
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+AGENT = os.environ.get("VALERIE_AGENT", "")
+if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", AGENT):
+    raise SystemExit("export VALERIE_AGENT first")
+SESSION = Path(f"/tmp/valerie-shot-{os.environ['USER']}-{AGENT}")
+MODULES = {p.stem: p.read_text() for p in sorted((ROOT / "desktop/src/theme").glob("size*.rs"))}
+KEYS = sorted(re.findall(r"^pub fn ([A-Z][A-Z_0-9]*)\(\) -> f32 \{$", "\n".join(MODULES.values()), re.M))
+
+
+def compile_sizes(scale):
+    # Compile exactly the same formulas, including scale, rounding and derived dimensions.
+    # Only data comes back over SSH. No dynamic loading or code execution in the app.
+    source = ["#![allow(unused)]", "mod config { pub fn number(_: &str, _: &str) -> Option<f32> { None } }"]
+    for mod, body in MODULES.items():
+        source.append(f"mod {mod} {{\n{body}\n}}")
+    source.append("fn main() {")
+    source.extend(f'println!("{key} {{}}", size::{key}());' for key in KEYS)
+    source.append("}")
+    remote = f"""set -e
+    cd src/public/valerie-{AGENT}
+    key=$(cat flake.nix flake.lock package.nix Cargo.lock nix/gpui.patch browser-host/*.nix | sha256sum | cut -c1-16)
+    . ~/.cache/valerie-devenv/shell-$key.sh
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    rustc --edition=2024 -o "$tmp/dimensions" -
+    VALERIE_UI_SCALE={float(scale)} "$tmp/dimensions"
+    """
+    builder = subprocess.check_output([ROOT / "scripts/hosts", "builder"], text=True).strip()
+    cmd = ["bash", "-c", remote] if not builder or os.uname().nodename == builder else [
+        "ssh", "-oControlMaster=auto", "-oControlPersist=300",
+        f"-oControlPath={Path.home()}/.cache/valerie-ssh-%C", builder, "bash -c " + shlex.quote(remote)]
+    output = subprocess.run(cmd, text=True, input="\n".join(source), stdout=subprocess.PIPE)
+    if output.returncode:
+        raise SystemExit("dimension build failed, previous preview retained")
+    values = {k: float(v) for k, v in (line.split() for line in output.stdout.splitlines())}
+    if sorted(values) != KEYS or not all(map(math.isfinite, values.values())):
+        raise SystemExit("invalid Rust dimension output")
+    return values
+
+
+def exchange(values=None):
+    ident = time.time_ns()
+    tmp = SESSION / "request.tmp"
+    tmp.write_text(json.dumps(dict(id=ident, values=values), allow_nan=False))
+    tmp.replace(SESSION / "request")
+    end = time.monotonic() + 4
+    while time.monotonic() < end:
+        try:
+            frame = json.loads((SESSION / "frame.json").read_text())
+            if frame["id"] == ident:
+                return frame
+        except FileNotFoundError:
+            pass
+        time.sleep(.005)
+    raise SystemExit("no paint acknowledgement, check the demo's app.log")
+
+
+def show(boxes, args):
+    if args.gap or args.inset:
+        try:
+            x, y, w, h = boxes[(args.gap or args.inset)[0]]
+            a, b, c, d = boxes[(args.gap or args.inset)[1]]
+        except KeyError as err:
+            raise SystemExit(f"no box {err}") from err
+        if args.gap:
+            print(f"x={max(a-x-w,x-a-c):g} y={max(b-y-h,y-b-d):g}")
+        else:
+            print(f"left={a-x:g} top={b-y:g} right={x+w-a-c:g} bottom={y+h-b-d:g}")
+    else:
+        for key, rect in sorted(boxes.items()):
+            if re.search(args.grep, key):
+                print(key, *rect)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["geom", "list", "tweak", "patch", "reset"])
+    p.add_argument("edits", nargs="*")
+    p.add_argument("--shot")
+    p.add_argument("--now", action="store_true", help="capture a mid-animation frame")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--grep", default="")
+    g.add_argument("--gap", nargs=2)
+    g.add_argument("--inset", nargs=2)
+    args = p.parse_args()
+    if (args.action == "tweak") != bool(args.edits):
+        p.error("only tweak accepts NAME=px and needs at least one value")
+    if args.action == "list":
+        print("\n".join(KEYS))
+        return
+    if not (SESSION / "scale").exists() or not (SESSION / "app.pid").exists():
+        p.error("start an agent demo with scripts/shot up --demo")
+    with (SESSION / "preview.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == "patch":
+            values = compile_sizes(exchange()["scale"])
+        elif args.action == "tweak":
+            values = exchange()["values"]
+            for edit in args.edits:
+                key, _, value = edit.partition("=")
+                if key not in KEYS or not value or not math.isfinite(float(value)):
+                    p.error(f"expected NAME=px, got {edit}")
+                values[key] = float(value)
+        else:
+            values = {} if args.action == "reset" else None
+        frame = exchange(values)
+        end = time.monotonic() + 3
+        while not args.now and frame.get("moving"):
+            if time.monotonic() > end:
+                raise SystemExit("strip still moving after 3 s")
+            time.sleep(.04)
+            frame = exchange()
+        show(frame["boxes"], args)
+        if args.shot:
+            # GPUI's paint has run. Allow the compositor to present before grim reads it.
+            subprocess.run([ROOT / "scripts/shot", "shot", args.shot], check=True,
+                           env=dict(os.environ, VALERIE_SETTLE="0.08"))
+
+
+if __name__ == "__main__":
+    main()

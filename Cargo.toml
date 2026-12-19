@@ -1,0 +1,26 @@
+[workspace]
+members = ["proto", "server", "desktop", "browser-wire"]
+resolver = "2"
+
+# Zed's own patches, which gpui's dependency tree relies on (as in zed's [patch.crates-io]).
+[patch.crates-io]
+async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "eb6b4fd17b9af5ecc226546bdd04185391b3e265" }
+
+# Use nix develop for the GPUI changes in nix/gpui.patch on top of the pinned public Zed.
+# gpui_linux with the idle-frame fix (Wayland windows sleep when clean), IME and colour emoji,
+# as in the daily app (valerie-old iter-864, patches/README.md).
+[patch."https://github.com/zed-industries/zed"]
+gpui_linux = { path = "vendor/gpui_linux" }
+
+# The app is one large crate: kept incremental, an install recompiles what changed, not all of it.
+# As iter-864's `ship` profile (its measurements): lto "off" (false still runs each crate's own
+# ThinLTO pass) and 256 codegen units for our crates, so an edit rebuilds in seconds; the
+# dependencies (gpui, wgpu, …) at one codegen unit, built once, keep frames as fast as full release.
+[profile.release]
+incremental = true
+lto = "off"
+codegen-units = 256
+
+[profile.release.package."*"]
+codegen-units = 1

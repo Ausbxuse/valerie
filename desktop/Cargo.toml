@@ -1,0 +1,49 @@
+[package]
+name = "valerie"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+live = []
+
+[dependencies]
+valerie-proto = { path = "../proto" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "350f33871e84d5ed83a403523e9490b9bf014a94" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "350f33871e84d5ed83a403523e9490b9bf014a94", features = ["wayland", "x11"] }
+# the frame log's per-call-site count of who asked for each frame (vendor/gpui_linux, asks.rs)
+gpui_linux = { git = "https://github.com/zed-industries/zed", rev = "350f33871e84d5ed83a403523e9490b9bf014a94" }
+futures = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+alacritty_terminal = "0.26"
+nucleo-matcher = "0.3"
+rayon = "1"
+ignore = "0.4"
+rmpv = "1.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_7881", "thread_safe"] }
+async-channel = "2"
+libc = "0.2"
+toml_edit = "0.23"
+browser-wire = { path = "../browser-wire" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+# figures in prose (agents/prose_fig_svg.rs), at iter-864's versions
+ratex-svg = { version = "=0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+dot-layout = { package = "layout-rs", version = "=0.1.3" }
+# the emoji scope's names and shortcodes (picker/emoji.rs), at iter-864's version
+emojis = "=0.9.1"
+
+[dev-dependencies]
+# Match the server's httparse features during desktop-only checks. Otherwise Cargo rebuilds
+# the HTTP stack, GPUI and its Linux backend when alternating package and workspace tests.
+httparse = "1"
+# gpui's layout engine at its version: table column tests lay out the cells as gpui does
+taffy = "=0.9.0"

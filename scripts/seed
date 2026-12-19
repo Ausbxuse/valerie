@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Publish or clone an isolated Cargo cache on the build host. Preserve the source mtimes Cargo saw alongside
+# the artifacts. The following checksum sync updates only files that really changed, even on revert.
+set -euo pipefail
+kind=${3:-release}
+[[ $kind == debug || $kind == release ]] || exit 2
+cache=$HOME/.cache/valerie-builds
+if [[ $kind == debug ]]; then cache=$cache/check; fi
+mkdir -p "$cache"
+exec 8>"$cache/lock"
+case $1 in
+  clone)
+    dest=$2
+    [[ $dest =~ ^(src/public/valerie-|[.]cache/valerie-checks/)[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 2
+    [[ ! -e $dest/target ]] || exit 0
+    flock -s 8
+    mkdir -p "${dest%/*}"
+    exec 7>"$cache/${dest##*/}.lock"
+    flock 7
+    [[ ! -e $dest/target ]] || exit 0
+    mkdir -p "$dest"
+    [[ -d $cache/current ]] || exit 0
+    # Never merge a partial target. A failed clone must be safe to retry.
+    tmp=$(mktemp -d "$cache/copy.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    cp -a --reflink=always "$cache/current/." "$tmp/"
+    mv "$tmp/target" "$dest/target"
+    cp -a "$tmp/." "$dest/"
+    ;;
+  publish)
+    # Publish only a successful build or check.
+    [[ $kind == debug || ( -x target/release/valerie && -x target/release/valerie-server ) ]] || exit 1
+    key=$(cat Cargo.lock Cargo.toml */Cargo.toml flake.{nix,lock} scripts/build-host scripts/seed | sha256sum)
+    key+="-$(( $(date +%s) / 21600 ))"
+    [[ ${2:-} == --force || $(cat "$cache/key" 2>/dev/null) != "$key" ]] || exit 0
+    flock 8
+    [[ ${2:-} == --force || $(cat "$cache/key" 2>/dev/null) != "$key" ]] || exit 0
+    tmp=$(mktemp -d "$cache/new.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir "$tmp/target"
+    cp -a --reflink=always "target/$kind" "$tmp/target/"
+    cp -a Cargo.* desktop server proto vendor browser-wire browser-host "$tmp/"
+    [[ ! -e $cache/current ]] || mv "$cache/current" "$tmp.old"
+    mv "$tmp" "$cache/current"
+    printf '%s\n' "$key" > "$cache/key"
+    rm -rf "$tmp.old"
+    ;;
+  *) exit 2 ;;
+esac

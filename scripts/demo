@@ -1,0 +1,626 @@
+#!/usr/bin/env bash
+# A fake world on the build host for trying every feature safely: stand-in agents on a private tmux server,
+# a fake HOME (~/.claude, a vault) and a valerie-server on the configured address serving only them; one world
+# per VALERIE_AGENT (default lead): /tmp/valerie-demo-<agent>, its own port in 7950-7999.
+#   scripts/demo up       build the server, (re)start the world     scripts/demo down   stop it
+#   scripts/demo ensure   start it only when it is not up and healthy (what `shot up --demo` runs)
+#   scripts/demo status   up or down, and its address                scripts/demo port   the port
+# Agents: demo-chat (idle, echoes what it gets), demo-busy (a running Bash step), demo-asks
+# (a permission prompt; a digit answers it), demo-sub (another session's prompt, two subagents
+# and a background shell at work), demo-pick (a question taking several, with free text),
+# demo-long (180 lines to scroll; its pane a Claude input box with a /model picker);
+# Escape stops the busy two; demo-busy queues what it is sent meanwhile, demo-sub drops it.
+# Codex stand-ins (a process named codex writing a rollout in the fake ~/.codex): demo-codex (at
+# work: Tab queues, Escape stops), demo-codex-asks (an approval prompt; a digit answers it).
+# Each works in a small git repo of its own under the world's work/.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+AGENT=${VALERIE_AGENT:-lead}
+# The demo world lives on the build host: from anywhere else, run there.
+[ "$(hostname)" = "$builder" ] || exec scripts/build-host env VALERIE_AGENT="$AGENT" VALERIE_DEMO_ROUNDS="${VALERIE_DEMO_ROUNDS:-30}" scripts/demo "$@"
+# Each agent's port comes from a registry on this machine (first free one in 7950-7999, kept),
+# so two agents never share a demo world.
+port_of() {
+  local reg=/tmp/valerie-demo-ports
+  (
+    flock 9
+    touch "$reg.$1.used"
+    local p; p=$(awk -v a="$1" '$1 == a { print $2 }' "$reg" 2>/dev/null)
+    if [ -z "$p" ]; then
+      for pass in kept stale; do
+        for c in $(seq 7950 7999); do
+          ss -ltnH "sport = :$c" | grep -q . && continue
+          # First pass: never-given ports; second: ports given out but with no world on them.
+          if grep -q " $c\$" "$reg" 2>/dev/null; then
+            [ "$pass" = stale ] || continue
+            # Not one asked for in the last half hour: its world may still be building.
+            local who; who=$(awk -v c="$c" '$2 == c { print $1; exit }' "$reg")
+            [ -z "$(find "$reg.$who.used" -mmin -30 2>/dev/null)" ] || continue
+            sed -i "/ $c\$/d" "$reg"
+          fi
+          p=$c; echo "$1 $c" >> "$reg"; break 2
+        done
+      done
+    fi
+    echo "$p"
+  ) 9>> "$reg.lock"
+}
+PORT=$(port_of "$AGENT")
+W=/tmp/valerie-demo-$AGENT; H=$W/home; S=$W/tmux; ADDR=$(scripts/hosts demo_ip):$PORT
+CLIENTS=$(scripts/hosts demo_clients)
+# Each stand-in works in a real git repo of this world (its cwd), named in its transcript.
+WK=$W/work
+# demo-sub's background shell writes its output where Claude Code keeps it (the only place the
+# server reads shells' output from).
+BG=/tmp/claude-$(id -u)/valerie-demo-$AGENT/tasks/b7k2.output
+# Claude Code's project folder for a cwd: every other character a dash.
+pdir() { printf %s "${1//[^a-zA-Z0-9]/-}"; }
+# The transcripts below say /demo/<name>/…: the stand-in's real folder.
+real() { sed "s#\([\" (]\)/demo/#\1$WK/#g"; }
+# A W x H PNG of 30 px green and brown stripes at FILE: stripes FILE W H.
+stripes() {
+  python3 -c 'import sys,zlib,struct
+w,h=int(sys.argv[2]),int(sys.argv[3])
+row=lambda y:b"\0"+bytes((110,150,70) if (y//30)%2 else (140,100,60))*w
+ch=lambda t,d:struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d))
+open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+ch(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+ch(b"IDAT",zlib.compress(b"".join(row(y) for y in range(h))))+ch(b"IEND",b""))' "$@"
+}
+# The user's login shell, without the calling (development) shell's prompt.
+tm() { env -u TMUX -u PS1 SHELL="$(getent passwd "$USER" | cut -d: -f7)" tmux -f /dev/null -S "$S" "$@"; }
+
+healthy() {
+  [ -f "$W/server.pid" ] && kill -0 "$(cat "$W/server.pid")" 2>/dev/null \
+    && tm has-session -t demo 2>/dev/null \
+    && [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://$ADDR/")" != 000 ] \
+    && mine
+}
+
+# Whoever answers on this world's port is this world's server (its tmux socket), not another
+# agent's that a reused port still reaches.
+mine() {
+  local pid
+  pid=$(ss -Hltnp "sport = :$PORT" | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -1)
+  [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "--tmux-socket $S "
+}
+
+down() {
+  rm -rf "${BG%/tasks/*}"
+  [ -f "$W/server.pid" ] && scripts/kill-ours "$W/" "$(cat "$W/server.pid")" || true
+  # This world's servers by their tmux socket, on whichever port: the registry may have given
+  # this world's port to another since.
+  local pid
+  for pid in $(ss -Hltnp 'sport >= :7950 and sport <= :7999' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+    tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- "--tmux-socket $S " || continue
+    scripts/kill-ours "$W/" "$pid" || true
+  done
+  # The world's whole tmux server (the demo session and any a test made on it, e.g. main-terms),
+  # by the pid it reports — ending only one session left the server, its stand-ins and shells
+  # running after the socket below was gone.
+  if [ -S "$S" ]; then
+    pid=$(tm display -p '#{pid}' 2>/dev/null || true)
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$W"
+}
+# The port given back for the next agent: on `down` alone. `up` starts with a down() too, and
+# gave away the port it was about to use: two worlds starting together got the same one.
+release() { ( flock 9; sed -i "/^$AGENT /d" /tmp/valerie-demo-ports ) 9>> /tmp/valerie-demo-ports.lock; }
+
+# Shared by every stand-in: its session file (atomic, with every key Claude Code 2.1 writes) and
+# transcript lines.
+COMMON='
+P="$D/projects/$DIR"; T="$P/$SID.jsonl"; mkdir -p "$P"; START=$(date +%s%3N)
+session() {
+  local now; now=$(date +%s%3N)
+  printf "{\"pid\":%s,\"sessionId\":\"%s\",\"cwd\":\"%s\",\"startedAt\":%s,\"procStart\":\"1\",\"version\":\"2.1.310\",\"peerProtocol\":1,\"peerFeatures\":[\"notify_idle\"],\"kind\":\"interactive\",\"entrypoint\":\"cli\",\"tmux\":\"demo:@0.%s\",\"name\":\"%s\",\"nameSource\":\"derived\",\"nameSince\":%s,\"updatedAt\":%s,\"status\":\"%s\",\"statusUpdatedAt\":%s,\"bridgeSessionId\":null}" \
+    $$ "$SID" "$CWD" "$START" "$TMUX_PANE" "$NAME" "$START" "$now" "$1" "$now" > "$D/sessions/$$.json.tmp"
+  mv "$D/sessions/$$.json.tmp" "$D/sessions/$$.json"
+}
+# JSON string body: backslash, quote and the line breaks a multi-line message carries.
+esc() { local e=${1//\\/\\\\}; e=${e//\"/\\\"}; e=${e//$'"'"'\n'"'"'/\\n}; printf %s "${e//$'"'"'\r'"'"'/}"; }
+# One message as Claude Code takes it into $MSG: a bracketed paste (the server'"'"'s, all its lines)
+# up to the Enter after it, or one typed line.
+paste_on() { printf "\033[?2004h"; }
+take() {
+  local l; IFS= read -r l || return 1
+  case $l in *$'"'"'\e[200~'"'"'*) ;; *) MSG=$l; return 0 ;; esac
+  MSG=${l#*$'"'"'\e[200~'"'"'}
+  while [[ $MSG != *$'"'"'\e[201~'"'"'* ]]; do IFS= read -r l || return 1; MSG+=$'"'"'\n'"'"'$l; done
+  MSG=${MSG%%$'"'"'\e[201~'"'"'*}
+}
+say() { printf "{\"type\":\"%s\",\"message\":{\"content\":\"%s\"}}\n" "$1" "$(esc "$2")" >> "$T"; }
+reply() { printf "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}]}}\n" "$(esc "$1")" >> "$T"; }
+queue() { printf "{\"type\":\"queue-operation\",\"operation\":\"%s\",\"content\":\"%s\"}\n" "$1" "$(esc "$2")" >> "$T"; }
+# At work until Escape (the server'"'"'s interrupt), as Claude Code: with `queues`, a line typed
+# meanwhile is queued (a queue-operation enqueue) and taken once it stops, else it is lost (a send
+# it didn'"'"'t take); then idle, echoing what it gets.
+until_escape() {
+  local k line= queued=() queues=${1:-}
+  while IFS= read -rsn1 -d "" k; do
+    case $k in
+      $'"'"'\e'"'"') break ;;
+      $'"'"'\r'"'"' | $'"'"'\n'"'"') [ -n "$queues" ] && [ -n "$line" ] && { queue enqueue "$line"; queued+=("$line"); }; line= ;;
+      *) line+=$k ;;
+    esac
+  done
+  say user "[Request interrupted by user]"; session idle; printf "\n  ⎿  Interrupted by user\n> "
+  for line in "${queued[@]}"; do queue dequeue ""; say user "$line"; reply "echo: $line"; done
+  paste_on; while take; do say user "$MSG"; reply "echo: $MSG"; printf "> "; done
+}
+'
+
+# demo-chat: echoes each message, and Esc Esc opens Claude Code's rewind list of its prompts (Up,
+# Enter, "2. Restore conversation" puts the prompt back in its box and forgets what came after).
+chat_rewind() { cat <<'EOF'
+session idle; stty -icanon -echo intr undef min 1
+mapfile -t PROMPTS < <(sed -n 's/^{"type":"user","message":{"content":"\(.*\)"}}$/\1/p' "$T")
+key() { IFS= read -rsn1 -d '' K; }
+# After Escape: an arrow ("[A"), a paste ("[200~"), or nothing (a bare Escape).
+seq() { S=; IFS= read -rsn1 -d '' -t 0.05 c || return 0; S=$c
+  while IFS= read -rsn1 -d '' c; do S+=$c; case $c in [A-Za-z~]) break ;; esac; done; }
+list() { clear; printf ' Rewind\n Restore the code and/or conversation to the point before…\n\n'
+  local i; for i in "${!PROMPTS[@]}"; do [ "$i" = "$1" ] && printf ' ❯ %s\n' "${PROMPTS[$i]:0:40}" || printf '   %s\n' "${PROMPTS[$i]:0:40}"; done
+  [ "$1" = ${#PROMPTS[@]} ] && printf ' ❯ (current)\n' || printf '   (current)\n'; }
+rewind() { local at=${#PROMPTS[@]}; list $at
+  while key; do case $K in
+    $'\e') seq; case $S in '[A') ((at > 0)) && ((at--)) ;; '[B') ((at < ${#PROMPTS[@]})) && ((at++)) ;; '') clear; printf '> '; return ;; esac; list $at ;;
+    $'\n'|$'\r') ((at == ${#PROMPTS[@]})) && { clear; printf '> '; return; }
+      printf '\n Confirm you want to restore to the point before your message?\n ❯ 1. Restore code and conversation\n   2. Restore conversation\n   3. Restore code\n   4. Never mind\n'
+      key; [ "$K" = 2 ] || { clear; printf '> '; return; }
+      LINE=${PROMPTS[$at]}; PROMPTS=("${PROMPTS[@]:0:$at}"); clear; printf '> %s' "$LINE"; return ;;
+  esac; done; }
+paste_on; printf "Ready.\n> "; LINE=; ESC=0
+while key; do
+  case $K in
+    $'\e') seq
+      if [ "$S" = '[200~' ]; then while key; do LINE+=$K; [[ $LINE == *$'\e[201~' ]] && break; done; LINE=${LINE%$'\e[201~'}
+      elif [ -z "$S" ]; then ((ESC)) && { ESC=0; rewind; continue; }; ESC=1; continue; fi ;;
+    $'\x03') LINE=; printf '\r\033[K> ' ;;
+    # A turn: busy for a second, then the echo and idle again (hooks and dots see it finish).
+    $'\n'|$'\r') [ -n "$LINE" ] && { session busy; say user "$LINE"; sleep 1; reply "echo: $LINE"; session idle; PROMPTS+=("$LINE"); printf '\n> '; }; LINE= ;;
+    $'\x7f') LINE=${LINE%?} ;;
+    *) LINE+=$K; printf %s "$K" ;;
+  esac; ESC=0
+done
+EOF
+}
+
+chat_log() { cat <<'EOF'
+{"type":"user","message":{"content":"How does the spring in the drawer settle? Show me the code."}}
+{"type":"assistant","message":{"id":"m0","model":"claude-opus-4-7","content":[{"type":"text","text":"As maths: each frame $v \\leftarrow (1-d)\\,v$ and $x \\leftarrow x + v$, so after $n$ frames\n\n$$v_n = (1-d)^n\\,v_0, \\qquad x_\\infty = x_0 + \\frac{v_0}{d}$$\n\n```mermaid\ngraph LR\n  Damp --> Move --> Rest\n  Move --> Damp\n```\n\n```dot\ndigraph { speed -> damping; damping -> position; position -> speed }\n```"}]}}
+{"type":"assistant","thinkingDurationMs":2400,"message":{"id":"m1","model":"claude-opus-4-7","usage":{"output_tokens":30},"content":[{"type":"thinking","thinking":"Read the spring first."}]}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/demo/chat/src/spring.rs"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","content":"//! The drawer's spring.\npub const DAMPING: f32 = 0.35;\n\npub struct Spring { x: f32, v: f32 }\nimpl Spring {\n    fn step(&mut self) { self.x += self.v; }\n}"}]}}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"TodoWrite","input":{"todos":[{"content":"Read the spring","status":"completed"},{"content":"Damp its speed each frame","status":"completed"},{"content":"Run the tests and the lint","status":"completed"}]}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Todos have been modified successfully."}]}}
+{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cargo test -p drawer spring","description":"Run the spring tests"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":"running 3 tests\ntest spring::settles ... ok\ntest spring::overshoots ... ok\ntest spring::rests ... ok\n\ntest result: ok. 3 passed"}]}}
+{"type":"assistant","message":{"id":"m3","content":[{"type":"tool_use","id":"b2","name":"Bash","input":{"command":"cargo clippy -p drawer -- -D warnings","description":"Lint the drawer"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b2","is_error":true,"content":"Exit code 1\nerror: unused variable: `damping`\n --> src/spring.rs:12:9"}]}}
+{"type":"assistant","message":{"id":"m4","content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/demo/chat/src/spring.rs","old_string":"    fn step(&mut self) { self.x += self.v; }","new_string":"    fn step(&mut self) {\n        self.v *= 1.0 - DAMPING;\n        self.x += self.v;\n    }"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"The file /demo/chat/src/spring.rs has been updated."}]}}
+{"type":"assistant","message":{"id":"m5","model":"claude-opus-4-7","usage":{"output_tokens":420},"content":[{"type":"text","text":"## How the spring settles\n\nEach frame the drawer's spring does two things:\n\n1. **Damps** its speed by a fixed share.\n2. **Moves** by the damped speed.\n\n- It stops once the speed is under `0.01`.\n- Overshoot stays below 4 px.\n\n### The step\n\n```rust\nfn step(&mut self) {\n    self.v *= 1.0 - DAMPING;\n    self.x += self.v;\n}\n```\n\nTo check it:\n\n```sh\ncargo test -p motion --release  # \"spring\" tests\n```\n\n| Damping | Frames to rest | Overshoot |\n|---|---|---|\n| 0.10 | 42 | 3.8 px |\n| 0.20 | 21 | 1.2 px |\n| 0.35 | 12 | 0 px |\n\nClippy flagged the unused `damping`; it is now used, and the tests pass. See [the spring notes](https://example.com/spring) for the maths[^1].\n\n> [!WARNING]\n> Above 0.35 the drawer stops short of its place.\n\n[^1]: Critical damping is 2·√k.\n\nThe drawer at rest:\n\n![the drawer at rest](/demo/chat/drawer.png)"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":48000}
+EOF
+}
+
+busy_log() { cat <<'EOF'
+{"type":"user","message":{"content":"Run the full test suite and tell me what fails."}}
+{"type":"assistant","message":{"id":"b1","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Running the whole suite; it takes a few minutes."}]}}
+{"type":"assistant","message":{"id":"b1","content":[{"type":"tool_use","id":"t2","name":"TodoWrite","input":{"todos":[{"content":"Build the workspace","status":"completed"},{"content":"Run every test","status":"in_progress"},{"content":"Sum up what fails","status":"pending"}]}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"Todos have been modified successfully."}]}}
+{"type":"assistant","message":{"id":"b1","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"run1","name":"Bash","input":{"command":"cargo test --workspace --release","description":"Run every test"}}]}}
+EOF
+}
+
+sub_log() { cat <<'EOF'
+{"type":"user","message":{"content":"<cross-session-message from=\"uds:/tmp/demo/lead.sock\" from-name=\"valerie-lead\" from-mode=\"prompting\">\nThe inbox needs the agent list's **sort order**; tell me when you find it.\n</cross-session-message>"}}
+{"type":"user","message":{"content":"Find where the agent list is drawn."}}
+{"type":"assistant","message":{"id":"s1","content":[{"type":"tool_use","id":"task1","name":"Agent","input":{"description":"Find the agent list","subagent_type":"Explore","prompt":"Find where the agent list is drawn and how it sorts."}}]}}
+{"type":"assistant","message":{"id":"s1","content":[{"type":"tool_use","id":"task2","name":"Agent","input":{"description":"Find the sort tests","subagent_type":"Explore","prompt":"Find the tests of the agent list's order.","run_in_background":true}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"task2","content":[{"type":"text","text":"Async agent launched successfully."}]}]}}
+{"type":"assistant","message":{"id":"s1","content":[{"type":"tool_use","id":"bg1","name":"Bash","input":{"command":"cargo build --release","description":"Build in the background","run_in_background":true}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bg1","content":"Command running in background with ID: b7k2. Output is being written to: @BG@. You will be notified when it completes."}]},"toolUseResult":{"backgroundTaskId":"b7k2"}}
+EOF
+}
+
+sub_steps() { cat <<'EOF'
+{"type":"user","isSidechain":true,"message":{"content":"Find where the agent list is drawn and how it sorts."}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"fn agent_list","path":"/demo/sub"}}]}}
+{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"g1","content":"desktop/src/agents/list.rs:40"}]}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"tool_use","id":"g2","name":"Read","input":{"file_path":"/demo/sub/desktop/src/agents/list.rs"}}]}}
+EOF
+}
+
+# demo-pick: Claude Code's question taking several (AskUserQuestion multiSelect): digits or Enter
+# tick boxes, arrows move, words typed on "Type something" fill it, Enter on Submit answers.
+pick_menu() { cat <<'EOF'
+stty -icanon -echo intr undef min 1
+B=(" " "✔" " "); L=("Hard to find my way" "Too much at once" "Type something"); at=0; W=
+rule() { printf '%.0s─' $(seq 64); printf '\n'; }
+mark() { [ "$at" = "$1" ] && printf '❯ ' || printf '  '; }
+draw() { clear; rule; printf '←  ☒ What is off  ✔ Submit  →\n\n What bothers you most about it? Pick any that apply.\n\n'
+  local i l; for i in 0 1 2; do l=${L[$i]}; [ $i = 2 ] && [ -n "$W" ] && l=$W
+    mark $i; printf '%s. [%s] %s\n' $((i + 1)) "${B[$i]}" "$l"; done
+  [ $at = 3 ] && printf '❯    Submit\n' || printf '     Submit\n'
+  rule; mark 4; printf '4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n'; }
+tick() { [ "${B[$1]}" = "✔" ] && B[$1]=" " || B[$1]="✔"; }
+done_() { local got= i l; for i in 0 1 2; do l=${L[$i]}; [ $i = 2 ] && l=$W
+    [ "${B[$i]}" = "✔" ] && got+="${got:+, }$l"; done
+  printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"q1","content":"%s"}]}}\n' "$(esc "$got")" >> "$T"
+  clear; reply "You picked: $got."; session idle; exec sleep infinity; }
+session waiting; draw
+while IFS= read -rsn1 -d '' K; do
+  case $K in
+    [1-3]) tick $((K - 1)) ;;
+    $'\e') IFS= read -rsn2 -t 0.05 S; case $S in '[A') ((at > 0)) && ((at--)) ;; '[B') ((at < 4)) && ((at++)) ;; esac ;;
+    $'\n'|$'\r') ((at == 3)) && done_; ((at < 3)) && tick $at ;;
+    *) ((at == 2)) && { W+=$K; B[2]="✔"; } ;;
+  esac; draw
+done
+EOF
+}
+
+# demo-long's input box (Claude Code's ❯ between two rules) and its /model picker: arrows move the
+# model and its effort, s uses them for this session, Esc closes (what the model pill drives).
+model_box() { cat <<'EOF'
+session idle; stty -icanon -echo intr undef min 1
+M=(Opus Sonnet Haiku); DESC=("Opus 4.7 · Most capable" "Fast everyday tasks" "Fastest")
+LV=("low medium high xhigh max" "low medium high" ""); cur=1; eff=high; at=1; e=high; LINE=
+rule() { printf '%.0s─' $(seq 64); printf '\n'; }
+box() { clear; printf 'Ready.\n\n'; rule; printf '❯ %s\n' "$LINE"; rule; printf '  ? for shortcuts\n'; }
+word() { case $1 in xhigh) printf 'Extra high' ;; *) printf '%s' "${1^}" ;; esac; }
+pick() { clear; printf ' Select model\n Switch between Claude models.\n\n'
+  local i; for i in 0 1 2; do [ $i = $at ] && printf ' ❯ ' || printf '   '
+    printf '%d. %-12s %s\n' $((i + 1)) "${M[$i]}$([ $i = $cur ] && printf ' ✔')" "${DESC[$i]}"; done
+  [ -n "${LV[$at]}" ] && printf '\n ◐ %s effort ← → to adjust\n' "$(word "$e")"
+  printf '\n Enter to set as default · s to use this session only · Esc to cancel\n'; }
+fit() { local l=" ${LV[$at]} "; [ -z "${LV[$at]}" ] && e= && return; [[ $l == *" $e "* ]] || e=${LV[$at]%% *}; }
+slide() { local -a l=(${LV[$at]}); local i; for i in "${!l[@]}"; do [ "${l[$i]}" = "$e" ] && break; done
+  i=$((i + $1)); ((i >= 0 && i < ${#l[@]})) && e=${l[$i]}; }
+picker() { at=$cur; e=$eff; pick
+  while IFS= read -rsn1 -d '' K; do case $K in
+    $'\e') IFS= read -rsn2 -t 0.05 S; case $S in
+      '[A') ((at > 0)) && ((at--)); fit ;; '[B') ((at < 2)) && ((at++)); fit ;;
+      '[C') slide 1 ;; '[D') slide -1 ;; '') box; return ;; esac ;;
+    s) cur=$at; eff=$e; box; return ;;
+  esac; pick; done; }
+paste_on; box
+while IFS= read -rsn1 -d '' K; do
+  case $K in
+    $'\e') IFS= read -rsn5 -t 0.05 S; [ "$S" = '[200~' ] && while IFS= read -rsn1 -d '' K; do LINE+=$K; [[ $LINE == *$'\e[201~' ]] && break; done; LINE=${LINE%$'\e[201~'} ;;
+    $'\n'|$'\r') if [ "$LINE" = /model ]; then LINE=; picker; continue; fi
+      [ -n "$LINE" ] && { say user "$LINE"; reply "echo: $LINE"; }; LINE= ;;
+    $'\x7f') LINE=${LINE%?} ;;
+    *) LINE+=$K ;;
+  esac; box
+done
+EOF
+}
+
+# The Codex stand-ins' shared part: their rollout (record shapes as Codex 0.164 writes them,
+# from iter-864's fixtures) under the fake ~/.codex, made when the process starts, as Codex does.
+CODEX_COMMON='
+R="$CH/sessions/2026/12/14/rollout-2026-12-14T10-00-00-$TID.jsonl"; mkdir -p "${R%/*}"
+esc() { local e=${1//\\/\\\\}; e=${e//\"/\\\"}; e=${e//$'"'"'\n'"'"'/\\n}; printf %s "${e//$'"'"'\r'"'"'/}"; }
+now() { date -u +%FT%T.%3NZ; }
+ms() { date +%s%3N; }
+ev() { printf "{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":%s}\n" "$(now)" "$1" >> "$R"; }
+item() { ev "{\"type\":\"item_completed\",\"thread_id\":\"$TID\",\"turn_id\":\"turn$1\",\"item\":$2,\"started_at_ms\":$(ms),\"completed_at_ms\":$(ms)}"; }
+user() { item "$1" "{\"type\":\"UserMessage\",\"id\":\"u$(ms)\",\"content\":[{\"type\":\"text\",\"text\":\"$(esc "$2")\",\"text_elements\":[]}]}"; }
+agent() { item "$1" "{\"type\":\"AgentMessage\",\"id\":\"msg_$(ms)\",\"content\":[{\"type\":\"Text\",\"text\":\"$(esc "$2")\"}],\"phase\":\"final_answer\"}"; }
+started() { ev "{\"type\":\"task_started\",\"turn_id\":\"turn$1\",\"started_at\":$(date +%s),\"model_context_window\":258400}"; }
+complete() { ev "{\"type\":\"task_complete\",\"turn_id\":\"turn$1\",\"duration_ms\":$2,\"last_agent_message\":null}"; }
+meta() { printf "{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{\"id\":\"%s\",\"cwd\":\"%s\"}}\n" "$(now)" "$TID" "$CWD" > "$R"; }
+# Idle: each line typed (a paste, then Enter) is a turn that echoes it.
+echo_turns() { local n=10 l; stty sane 2>/dev/null; printf "\033[?2004h› "
+  while IFS= read -r l; do l=${l//$'"'"'\e[200~'"'"'/}; l=${l//$'"'"'\e[201~'"'"'/}; [ -z "$l" ] && continue
+    n=$((n + 1)); started $n; user $n "$l"; agent $n "echo: $l"; complete $n 900; printf "› "; done; }
+'
+
+# demo-codex: a finished turn (a read, the plan, an edit, tests, the reply), then a second at
+# work: pasted words then Tab join its queue, Escape stops it and it echoes from then on.
+codex_log() { cat <<'EOF'
+{"timestamp":"2026-12-14T10:00:00.000Z","type":"session_meta","payload":{"id":"TID","cwd":"/demo/codex","cli_version":"0.164.0","originator":"codex-tui","source":"cli"}}
+{"timestamp":"2026-12-14T10:00:00.100Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn1","started_at":1797242400,"model_context_window":258400}}
+{"timestamp":"2026-12-14T10:00:00.100Z","type":"turn_context","payload":{"turn_id":"turn1","cwd":"/demo/codex","model":"gpt-6.1-sol","effort":"high"}}
+{"timestamp":"2026-12-14T10:00:00.200Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Damp the drawer's spring so it settles without overshoot.","text_elements":[]}]},"started_at_ms":1797242400200,"completed_at_ms":1797242400200}}
+{"timestamp":"2026-12-14T10:00:03.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"Reasoning","id":"rs_1"},"started_at_ms":1797242400300,"completed_at_ms":1797242403300}}
+{"timestamp":"2026-12-14T10:00:03.500Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"CommandExecution","id":"exec-1","command":["/bin/bash","-lc","sed -n '1,40p' src/spring.rs"],"cwd":"/demo/codex","parsed_cmd":[{"type":"read","cmd":"sed -n '1,40p' src/spring.rs","name":"spring.rs","path":"src/spring.rs"}],"source":"unified_exec_startup","status":"completed","stderr":"","aggregated_output":"//! The drawer's spring.\npub const DAMPING: f32 = 0.35;\n","exit_code":0},"started_at_ms":1797242403500,"completed_at_ms":1797242403520}}
+{"timestamp":"2026-12-14T10:00:04.000Z","type":"response_item","payload":{"type":"function_call","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"Read the spring\",\"status\":\"completed\"},{\"step\":\"Damp its speed each frame\",\"status\":\"completed\"},{\"step\":\"Run the tests\",\"status\":\"completed\"}]}","call_id":"call_plan1"}}
+{"timestamp":"2026-12-14T10:00:06.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"FileChange","id":"exec-2","changes":{"/demo/codex/src/spring.rs":{"type":"update","unified_diff":"@@ -5,3 +5,6 @@\n impl Spring {\n-    fn step(&mut self) { self.x += self.v; }\n+    fn step(&mut self) {\n+        self.v *= 1.0 - DAMPING;\n+        self.x += self.v;\n+    }\n }\n"}},"status":"completed","stderr":""},"started_at_ms":1797242406000,"completed_at_ms":1797242406000}}
+{"timestamp":"2026-12-14T10:00:09.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"CommandExecution","id":"exec-3","command":["/bin/bash","-lc","cargo test -p drawer spring"],"cwd":"/demo/codex","parsed_cmd":[{"type":"unknown","cmd":"cargo test -p drawer spring"}],"source":"unified_exec_startup","status":"completed","stderr":"","aggregated_output":"running 3 tests\ntest spring::settles ... ok\ntest spring::overshoots ... ok\ntest spring::rests ... ok\n\ntest result: ok. 3 passed\n","exit_code":0},"started_at_ms":1797242406500,"completed_at_ms":1797242409000}}
+{"timestamp":"2026-12-14T10:00:10.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":18400},"last_token_usage":{"output_tokens":640}}}}
+{"timestamp":"2026-12-14T10:00:11.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"TID","turn_id":"turn1","item":{"type":"AgentMessage","id":"msg_1","content":[{"type":"Text","text":"The spring now damps its speed by `DAMPING` each frame before it moves, so it settles in 12 frames with no overshoot. The three spring tests pass."}],"phase":"final_answer"},"started_at_ms":1797242410000,"completed_at_ms":1797242411000}}
+{"timestamp":"2026-12-14T10:00:11.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn1","duration_ms":11000,"last_agent_message":"The spring now damps its speed."}}
+EOF
+}
+
+codex_work() { cat <<'EOF'
+codex_log | sed "s/TID/$TID/g" > "$R"
+started 2; user 2 "Run the whole suite and tell me what fails."
+item 2 '{"type":"CommandExecution","id":"exec-4","command":["/bin/bash","-lc","cargo build --workspace"],"cwd":"'"$CWD"'","parsed_cmd":[{"type":"unknown","cmd":"cargo build --workspace"}],"source":"unified_exec_startup","status":"completed","stderr":"","aggregated_output":"Finished release profile","exit_code":0}'
+stty -icanon -echo intr undef min 1; Q=(); LINE=
+draw() { clear; printf "• Working (esc to interrupt)\n"
+  if ((${#Q[@]})); then printf "• Queued follow-up inputs\n"; printf "  ↳ %s\n" "${Q[@]}"; printf "  shift + ← edit last queued message\n"; fi
+  printf "\n› %s" "$LINE"; }
+printf "\033[?2004h"; draw
+while IFS= read -rsn1 -d "" K; do
+  case $K in
+    $'\e') IFS= read -rsn1 -d "" -t 0.05 c || { ev "{\"type\":\"turn_aborted\",\"turn_id\":\"turn2\",\"reason\":\"interrupted\"}"; clear; echo_turns; exit; }
+      S=$c; while IFS= read -rsn1 -d "" c; do S+=$c; case $c in [A-Za-z~]) break ;; esac; done ;;
+    $'\t') [ -n "$LINE" ] && Q+=("$LINE"); LINE= ;;
+    $'\n'|$'\r') ;;
+    $'\x7f') LINE=${LINE%?} ;;
+    *) LINE+=$K ;;
+  esac; draw
+done
+EOF
+}
+
+# demo-codex-asks: waits on Codex's approval prompt for `rm -rf build`; a digit answers it.
+codex_asks() { cat <<'EOF'
+meta; started 1; user 1 "Clean the build folder."
+printf "• Explored\n  └ List build\n\n  Would you like to run the following command?\n\n  Reason: clean the stale build output\n\n  \$ rm -rf build\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with \`rm -rf\` (p)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"
+IFS= read -rsn1 k; clear
+case $k in 1|2|y|p) item 1 '{"type":"CommandExecution","id":"exec-rm","command":["/bin/bash","-lc","rm -rf build"],"cwd":"'"$CWD"'","parsed_cmd":[{"type":"unknown","cmd":"rm -rf build"}],"source":"unified_exec_startup","status":"completed","stderr":"","aggregated_output":"","exit_code":0}'
+  agent 1 "Removed build/." ;;
+*) agent 1 "Left build/ as it is." ;; esac
+complete 1 4000; echo_turns
+EOF
+}
+
+# The Codex stand-ins: one program named codex (what the server looks for), run as either demo
+# agent; launched from the new-task sheet it echoes its first prompt. Their thread names, as
+# Codex keeps them.
+codex_agents() {
+  mkdir -p "$H/.codex/sessions"
+  printf '{"id":"t-codex","thread_name":"demo-codex"}\n{"id":"t-codex-asks","thread_name":"demo-codex-asks"}\n' \
+    > "$H/.codex/session_index.jsonl"
+  {
+    # Named codex as the real one is (env runs it as bash).
+    printf '#!/usr/bin/env bash\nprintf codex > /proc/$$/comm\n: "${CH:=%s/.codex}" "${TID:=launch$$}" "${CWD:=$PWD}"\n%s\n' "$H" "$CODEX_COMMON"
+    printf "codex_log() { cat <<'LOG'\n%s\nLOG\n}\n" "$(codex_log | real)"
+    printf 'case ${1:-} in\ndemo-codex)\n'; codex_work
+    printf ';;\ndemo-codex-asks)\n'; codex_asks
+    printf ';;\n*) meta; [ "${1:-}" = -- ] && shift\n'
+    printf '[ -n "${1:-}" ] && { started 1; user 1 "$1"; agent 1 "echo: $1"; complete 1 900; }\necho_turns ;;\nesac\n'
+  } > "$W/bin/codex"
+  chmod +x "$W/bin/codex"
+  local name
+  for name in codex codex-asks; do
+    tm new-window -d -t demo: -c "$WK/$name" -n "demo-$name" "CH=$H/.codex TID=t-$name CWD=$WK/$name $W/bin/codex demo-$name"
+  done
+}
+
+# Each stand-in's cwd: a small git repo with a few commits, one uncommitted change, and the files
+# its transcript reads and edits (demo-chat's spring before its Edit, the edit left uncommitted).
+repos() {
+  g() { git -C "$r" -c user.name=Demo -c user.email=demo@valerie.invalid "$@" > /dev/null; }
+  put() { mkdir -p "$r/$(dirname "$1")"; printf '%s\n' "$2" > "$r/$1"; }
+  commit() { g add -A; g commit -m "$1"; }
+  local r n
+  for n in chat busy asks sub pick long codex codex-asks; do
+    r=$WK/$n; mkdir -p "$r"; g init -b main
+    put Cargo.toml "[package]"$'\n'"name = \"$n\""$'\n'"version = \"0.1.0\""$'\n'"edition = \"2024\""
+    put README.md "# demo-$n"$'\n\n'"A drawer that settles like a spring."; commit "Start $n"
+  done
+  r=$WK/chat
+  put src/spring.rs $'//! The drawer\'s spring.\npub const DAMPING: f32 = 0.35;\n\npub struct Spring { x: f32, v: f32 }\nimpl Spring {\n    fn step(&mut self) { self.x += self.v; }\n}'
+  commit "Spring: position and speed"
+  put tests/spring.rs $'#[test]\nfn settles() {}\n#[test]\nfn overshoots() {}\n#[test]\nfn rests() {}'
+  commit "Spring tests: settles, overshoots, rests"
+  sed -i 's/^    fn step(&mut self) { self.x += self.v; }$/    fn step(\&mut self) {\n        self.v *= 1.0 - DAMPING;\n        self.x += self.v;\n    }/' "$r/src/spring.rs"
+  cp -r "$r/src" "$WK/long/"; r=$WK/long; commit "The spring"; printf '// round 31\n' >> "$r/src/spring.rs"
+  r=$WK/busy; put src/lib.rs $'//! The workspace under test.\npub fn spring_rest() -> u32 { 12 }'; commit "Library"
+  put src/lib.rs $'//! The workspace under test.\npub fn spring_rest() -> u32 { 12 }\n\n#[test]\nfn rests() { assert_eq!(spring_rest(), 12); }'
+  r=$WK/codex; cp -r "$WK/chat/src" "$r/"; commit "The spring"
+  r=$WK/codex-asks; put build/out.txt "stale build output"; put .gitignore "/build"; commit "Ignore the build"
+  r=$WK/asks; put build/out.txt "stale build output"; put .gitignore "/build"; commit "Ignore the build"
+  put src/main.rs 'fn main() { println!("spring"); }'
+  r=$WK/sub
+  put desktop/src/agents/list.rs "$(printf '//! The agent list.\n'; for i in $(seq 2 39); do printf '// row %s\n' "$i"; done
+    printf 'pub fn agent_list(names: &mut [String]) {\n    names.sort();\n}')"
+  commit "Agent list"; put desktop/src/agents/order.rs '//! Tests of the list order (spring-loaded scroll).'; commit "Order tests"
+  printf '// sorted by name, then by spring order\n' >> "$r/desktop/src/agents/list.rs"
+  r=$WK/pick; put notes.md "# What is off"$'\n\n'"- the spring overshoots"; commit "Notes"
+  printf -- '- too much at once\n' >> "$r/notes.md"
+}
+
+# demo-long: a conversation many screens long (VALERIE_DEMO_ROUNDS, 30 rounds, 180 lines: questions, steps with their
+# output, replies with code and a table), for keep-place, scrolling, G/gg and selection.
+long_log() {
+  local i
+  for i in $(seq 1 "${VALERIE_DEMO_ROUNDS:-30}"); do
+    printf '{"type":"user","message":{"content":"Round %s: tune the spring again, damping 0.%02d."}}\n' "$i" "$i"
+    printf '{"type":"assistant","message":{"id":"l%sa","content":[{"type":"tool_use","id":"lr%s","name":"Read","input":{"file_path":"/demo/long/src/spring.rs"}}]}}\n' "$i" "$i"
+    printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"lr%s","content":"pub const DAMPING: f32 = 0.35;\\nfn step(&mut self) { self.x += self.v; }"}]}}\n' "$i"
+    printf '{"type":"assistant","message":{"id":"l%sb","content":[{"type":"tool_use","id":"lb%s","name":"Bash","input":{"command":"cargo test spring -- --damping 0.%02d","description":"Test round %s"}}]}}\n' "$i" "$i" "$i" "$i"
+    printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"lb%s","content":"running 3 tests\\ntest spring::settles ... ok\\ntest spring::rests ... ok\\n\\ntest result: ok. 3 passed"}]}}\n' "$i"
+    if (( i % 6 == 0 )); then
+      printf '{"type":"assistant","message":{"id":"l%sc","content":[{"type":"text","text":"Round %s sums up so far:\\n\\n| Round | Damping | Frames | Overshoot |\\n|---|---|---|---|\\n| %s | 0.%02d | %s | %s.%s px |\\n| %s | 0.%02d | %s | 0 px |\\n\\nThe overshoot falls as the damping grows."}]}}\n' \
+        "$i" "$i" "$((i - 1))" "$((i - 1))" "$((60 - i))" "$((i % 4))" "$((i % 10))" "$i" "$i" "$((58 - i))"
+    else
+      printf '{"type":"assistant","message":{"id":"l%sc","content":[{"type":"text","text":"Round %s: %s frames to rest.\\n\\n- the speed falls by 0.%02d each frame\\n- it stops under `0.01`\\n\\n```rust\\nfn step(&mut self) {\\n    self.v *= 1.0 - 0.%02d;\\n    self.x += self.v;\\n}\\n```\\n\\nNext I try a little more damping."}]}}\n' \
+        "$i" "$i" "$((60 - i))" "$i" "$i"
+    fi
+  done
+}
+
+up() {
+  down
+  local server=${VALERIE_DEMO_BIN:-$PWD/target/release/valerie-server}
+  if [[ -z ${VALERIE_DEMO_BIN:-} ]]; then
+    if [[ -n ${VALERIE_CARGO_VENDOR:-} ]]; then
+      cargo build -q --release -p valerie-server
+    else
+      nix build .#valerie-server --out-link "$W-server"
+      server="$W-server/bin/valerie-server"
+    fi
+  fi
+  [[ -x $server ]] || { echo "demo: missing server binary" >&2; return 1; }
+  mkdir -p "$H/.claude/sessions" "$H/.claude/projects" "$H/Valkrie" "$W/bin"
+  printf '## Todo\n- [ ] Tea ➕ 2026-12-01\n- [ ] Call the bank ⏰ 2026-12-14 9:00\n- [ ] Water the plants 🔁 every week ➕ 2026-12-01\n- [x] Milk ✅ 2026-12-12 ➕ 2026-12-10\n\n## Thoughts\n- a drawer that settles like a spring\n\n' > "$H/Valkrie/Home.md"
+  # A note to read rich: tasks, wiki links (one to a note, one renamed) and web links.
+  printf '# Garden plan\n\nThe week is on [[Home]]; what to sow is in [[Seeds|the seed list]].\n\n- [ ] Order compost\n- [x] Sketch the beds\n- [ ] Read <https://www.rhs.org.uk/vegetables>\n\nMore on [raised beds](https://en.wikipedia.org/wiki/Raised-bed_gardening).\n' > "$H/Valkrie/Garden.md"
+  # A note with every Markdown block: callouts, a framed table, footnotes, nested lists and quotes.
+  printf '# Blocks\n\nA fact with a source[^1] and a second[^2].\n\n> [!NOTE]\n> Notes are blue.\n\n> [!TIP]\n> Tips are blue too.\n\n> [!IMPORTANT]\n> Important is purple.\n\n> [!WARNING]\n> Warnings are amber.\n>\n> Even over two paragraphs.\n\n> [!CAUTION]\n> Caution is amber.\n\n| Bed | Sown | Rows |\n|:---|:---:|---:|\n| North | peas | 4 |\n| South | **beans** | 12 |\n\n- one\n  - nested\n    - deeper\n- two\n\n> a quote\n> > inside a quote\n\n[^1]: The first source.\n[^2]: The second, longer source that wraps onto a second line when the column is narrow enough.\n' > "$H/Valkrie/Blocks.md"
+  # A note with figures: inline and display math, a Mermaid and a Graphviz diagram, one bad.
+  cat > "$H/Valkrie/Figures.md" <<'EOF'
+# Figures
+
+Euler's identity $e^{i\pi} + 1 = 0$ inline, and the Gaussian on its own:
+
+$$\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}$$
+
+```mermaid
+flowchart TD
+  Idea --> Draft --> Review
+  Review -->|changes| Draft
+  Review --> Ship
+```
+
+```dot
+digraph { rankdir=LR; vault -> server -> desktop; server -> phone }
+```
+
+A formula that doesn't parse shows its source:
+
+```latex
+\frac{1}{
+```
+EOF
+  printf '# Seeds\n\n- [ ] Peas\n- [ ] Beans\n\nBack to [[Garden]].\n' > "$H/Valkrie/Seeds.md"
+  # A note with pictures: an Obsidian embed beside it (wider than the column), one from the web.
+  stripes "$H/Valkrie/beds.png" 720 240
+  printf '# Pictures\n\nThe beds from above:\n\n![[beds.png]]\n\nAnd from the web, ![a path in the woods](https://picsum.photos/id/28/480/300.jpg) under the trees.\n' > "$H/Valkrie/Pictures.md"
+  # A note with media: a video's still and length, a recording to play in place, a PDF's first page.
+  mkdir -p "$H/Valkrie/media"
+  "${VALERIE_BUILD_FFMPEG:-ffmpeg}" -v error -y -f lavfi -i testsrc2=d=4:s=640x360:r=25 -c:v mpeg4 \
+    "$H/Valkrie/media/walk.mp4" 2> /dev/null
+  python3 -c 'import sys,wave,math,struct
+w=wave.open(sys.argv[1],"wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+w.writeframes(b"".join(struct.pack("<h",int(6000*math.sin(i*440*2*math.pi/8000))) for i in range(8000*75)))' "$H/Valkrie/media/bees.wav"
+  python3 -c 'import sys
+objs=["<</Type/Catalog/Pages 2 0 R>>","<</Type/Pages/Kids[3 0 R 5 0 R]/Count 2>>"]
+for n,t in ((4,"Planting plan"),(6,"Page two")):
+  objs.append("<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents %d 0 R/Resources<</Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>>>" % n)
+  s="BT /F1 24 Tf 40 340 Td (%s) Tj ET 0 0 1 rg 40 60 220 240 re f" % t
+  objs.append("<</Length %d>>stream\n%s\nendstream" % (len(s), s))
+out,offs=b"%PDF-1.4\n",[]
+for i,o in enumerate(objs):
+  offs.append(len(out)); out+=("%d 0 obj%s endobj\n" % (i+1,o)).encode()
+x=len(out); out+=("xref\n0 %d\n0000000000 65535 f \n" % (len(objs)+1)).encode()
+out+=b"".join(b"%010d 00000 n \n" % o for o in offs)
+out+=("trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1,x)).encode()
+open(sys.argv[1],"wb").write(out)' "$H/Valkrie/media/plan.pdf"
+  printf '# Media\n\nA walk through the beds:\n\n![](media/walk.mp4)\n\nThe bees, recorded:\n\n![](media/bees.wav)\n\nThe planting plan:\n\n![](media/plan.pdf)\n' > "$H/Valkrie/Media.md"
+  # The status line's usage cache: 5-hour 42 % resetting in 2 h 10 m, weekly 63 %.
+  mkdir -p "$H/.cache"; local now; now=$(date +%s)
+  printf '{"fetchedAtMs": %s000, "utilization": {"five_hour": {"utilization": 42.0, "resets_at": "%s"}, "seven_day": {"utilization": 63.0, "resets_at": "%s"}}}' \
+    "$now" "$(date -u -d @$((now + 7800)) +%FT%TZ)" "$(date -u -d @$((now + 300000)) +%FT%TZ)" > "$H/.cache/claude-statusline-usage.json"
+  repos
+  stripes "$WK/chat/drawer.png" 960 600
+  local P=$H/.claude/projects n
+  for n in chat busy asks sub pick long; do local "p_$n=$P/$(pdir "$WK/$n")"; done
+  mkdir -p "$p_chat" "$p_busy" "$p_sub/sub1/subagents" "$p_asks" "$p_pick"
+  chat_log | real > "$p_chat/chat1.jsonl"
+  busy_log | real > "$p_busy/busy1.jsonl"
+  sub_log | real | sed "s#@BG@#$BG#" > "$p_sub/sub1.jsonl"
+  mkdir -p "${BG%/*}"; : > "$BG"
+  mkdir -p "$p_long"; long_log | real > "$p_long/long1.jsonl"
+  sub_steps | real > "$p_sub/sub1/subagents/agent-a.jsonl"
+  printf '{"toolUseId":"task1","agentType":"Explore","finished":false}' \
+    > "$p_sub/sub1/subagents/agent-a.meta.json"
+  sub_steps | real > "$p_sub/sub1/subagents/agent-b.jsonl"
+  printf '{"toolUseId":"task2","agentType":"Explore","finished":false}' \
+    > "$p_sub/sub1/subagents/agent-b.meta.json"
+  printf '{"type":"user","message":{"content":"Which parts feel off?"}}\n{"type":"assistant","message":{"content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"What bothers you most about it? Pick any that apply.","header":"What is off","multiSelect":true,"options":[{"label":"Hard to find my way","description":""},{"label":"Too much at once","description":""}]}]}}]}}\n' \
+    > "$p_pick/pick1.jsonl"
+  printf '{"type":"user","message":{"content":"Clean the build folder."}}\n{"type":"assistant","message":{"content":[{"type":"tool_use","id":"rm1","name":"Bash","input":{"command":"rm -rf build","description":"Clean the build"}}]}}\n' \
+    > "$p_asks/asks1.jsonl"
+  # A past session no agent runs now (the picker's `!`); resuming it starts the stand-in.
+  mkdir -p "$P/-demo-old"
+  # Line shapes as real Claude Code writes them: the title is a later `ai-title` line.
+  printf '{"parentUuid":null,"isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":"Make the drawer settle without overshoot."},"uuid":"u1","timestamp":"2026-10-30T04:36:30.805Z","userType":"external","entrypoint":"cli","cwd":"%s","sessionId":"old1","version":"2.1.314","gitBranch":"HEAD"}\n{"parentUuid":"u1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Damping 0.35 settles in 12 frames with no overshoot."}],"stop_reason":"end_turn"},"type":"assistant","uuid":"a1","timestamp":"2026-10-30T04:36:40.000Z","cwd":"%s","sessionId":"old1","version":"2.1.314"}\n{"type":"ai-title","aiTitle":"Drawer spring tuning","sessionId":"old1"}\n' \
+    "$H/src/public/demo-launch" "$H/src/public/demo-launch" > "$P/-demo-old/old1.jsonl"
+  touch -d '3 hours ago' "$P/-demo-old/old1.jsonl"
+  # Headless runs (`claude -p`, entrypoint sdk-cli), newer than old1: the picker never lists them.
+  for i in 1 2 3; do
+    printf '{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"Headless run %s: rate this diff."},"uuid":"u1","timestamp":"2026-10-30T05:00:00.000Z","userType":"external","entrypoint":"sdk-cli","cwd":"%s","sessionId":"cron%s","version":"2.1.314"}\n{"parentUuid":"u1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Fine."}],"stop_reason":"end_turn"},"type":"assistant","uuid":"a1","timestamp":"2026-10-30T05:00:05.000Z","cwd":"%s","sessionId":"cron%s","version":"2.1.314"}\n' \
+      "$i" "$H/src/public/demo-launch" "$i" "$H/src/public/demo-launch" "$i" > "$P/-demo-old/cron$i.jsonl"
+    touch -d "$i hours ago" "$P/-demo-old/cron$i.jsonl"
+  done
+  agents
+  # tmux gives a session made from outside its server the PATH of the caller: the stand-in first.
+  HOME=$H PATH="$W/bin:$PATH" setsid env -u CODEX_HOME "$server" "$ADDR" --clients "$CLIENTS" --tmux-socket "$S" --vault "$H/Valkrie" \
+    > "$W/server.log" 2>&1 < /dev/null &
+  echo $! > "$W/server.pid"
+  sleep 0.5
+  kill -0 "$(cat "$W/server.pid")" || { cat "$W/server.log"; exit 1; }
+  echo "demo on http://$ADDR"
+}
+
+agents() {
+  { printf '%s\n' "$COMMON"; chat_rewind; } > "$W/bin/demo-chat.sh"
+  printf '%s\nsession busy\nprintf "● Bash(cargo test --workspace --release)\\n  ⎿  Running…\\n"\nuntil_escape queues\n' \
+    "$COMMON" > "$W/bin/demo-busy.sh"
+  # its background shell: a build writing a line a second to its output file
+  cat > "$W/bin/demo-sub.sh" <<EOF
+$COMMON
+session busy
+( for i in \$(seq 600); do echo "   Compiling demo-crate-\$i v0.1.\$i"; sleep 1; done ) >> $BG &
+until_escape
+EOF
+  { printf '%s\n' "$COMMON"; model_box; } > "$W/bin/demo-long.sh"
+  { printf '%s\n' "$COMMON"; pick_menu; } > "$W/bin/demo-pick.sh"
+  cat > "$W/bin/demo-asks.sh" <<EOF
+$COMMON
+printf '● Bash(rm -rf build)\n\n'
+printf '%.0s─' \$(seq 64); printf '\n'
+printf ' Bash command\n\n   rm -rf build\n   Clean the build\n\n Do you want to proceed?\n'
+printf ' ❯ 1. Yes\n   2. Yes, and don\x27t ask again for rm commands in $WK/asks\n'
+printf '   3. No, and tell Claude what to do differently (esc)\n'
+session waiting
+IFS= read -rsn1 k
+clear
+printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"rm1","content":"chose %s"}]}}\n' "\$k" >> "\$T"
+reply "You chose \$k."
+session idle
+exec sleep infinity
+EOF
+  # POST /launch on the demo's tmux runs this stand-in, never the real claude.
+  cat > "$W/bin/claude" <<EOF
+#!/usr/bin/env bash
+shift; D=$H/.claude; NAME=\$(basename "\$PWD"); SID=launch\$\$; CWD=\$PWD; DIR=\${PWD//\\//-}
+$COMMON
+session idle; say user "\$*"; reply "echo: \$*"; paste_on; printf "> "
+while take; do say user "\$MSG"; reply "echo: \$MSG"; printf "> "; done
+EOF
+  chmod +x "$W/bin/claude"; mkdir -p "$H/src/public/demo-launch"
+  local first=1 name
+  for name in chat busy asks sub pick long; do
+    local cmd="D=$H/.claude NAME=demo-$name SID=${name}1 CWD=$WK/$name DIR=$(pdir "$WK/$name") bash $W/bin/demo-$name.sh"
+    if [ $first = 1 ]; then tm new-session -d -s demo -x 120 -y 30 -c "$WK/$name" -n "demo-$name" "$cmd"; first=0
+    else tm new-window -d -t demo: -c "$WK/$name" -n "demo-$name" "$cmd"; fi
+  done
+  codex_agents
+  # The rail lists the windows in tmux's order: by name, the order scripts/smoke and walk expect.
+  local n=20
+  for name in asks busy chat codex codex-asks long pick sub; do
+    tm move-window -d -s "demo:=demo-$name" -t "demo:$((n++))"
+  done
+  tm set-environment -g PATH "$W/bin:$PATH"
+  sleep 0.5
+}
+
+case ${1:-} in
+  up) up ;;
+  ensure) if healthy; then echo "demo on http://$ADDR (reused)"; else up; fi ;;
+  down) down; release ;;
+  status) if healthy; then echo "up http://$ADDR"; else echo "down ($ADDR)"; exit 1; fi ;;
+  port) echo "$PORT" ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Runs a command in this working tree on the build host (compiles go there; the workstation is a laptop), in the
+# flake's shell, and logs the loop's time to ~/.local/state/valerie-new/loops.tsv on the workstation.
+#   scripts/build-host cargo test -p valerie-server
+#   VALERIE_AGENT=me VALERIE_OWN="desktop/src/review scripts/demo" scripts/build-host cargo build …
+# The mirror lives at ~/src/public/valerie-<workspace>. With VALERIE_AGENT=<name> (several agents at
+# once) to valerie-<name>, with a build cache of its own seeded from the shared one, so agents
+# never queue on one cargo lock. With VALERIE_OWN (space-separated paths) the agent's folder gets
+# HEAD plus only those paths' working-tree state, so other agents' half-done edits never break it.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+workspace=$(scripts/hosts workspace) || exit 2
+if [[ -z $builder ]]; then
+  if [[ -z ${VALERIE_CARGO_VENDOR:-} ]]; then exec nix develop -c "$@"; fi
+  exec "$@"
+fi
+start=$(date +%s.%N)
+# One ssh connection to the build host, kept open a while: each call here (and rsync's) skips the handshake.
+mux=(-o ControlMaster=auto -o "ControlPath=$HOME/.cache/valerie-ssh-%C" -o ControlPersist=300)
+ssh() { command ssh "${mux[@]}" "$@"; }
+export RSYNC_RSH="ssh ${mux[*]}"
+# On the build host itself (an agent at work there) the same commands run here, from the home folder, with no
+# ssh to itself (it has no key for itself; agents worked around it with shims).
+to="$builder:"
+if [[ $(hostname) == "$builder" ]]; then
+  ssh() { [[ $1 == "$builder" ]] && shift; (cd ~ && bash -c "$*"); }
+  to=$HOME/
+fi
+dir=src/public/valerie-${VALERIE_AGENT:-$workspace}
+if [[ -n ${VALERIE_AGENT:-} ]]; then
+  [[ $VALERIE_AGENT =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 2
+  case $VALERIE_AGENT in "$workspace"|old|agents|wt|landing) echo "reserved agent name" >&2; exit 2;; esac
+  kind=release
+  # Use the same debug dependencies for diagnostics, focused tests and the gate. A plain
+  # cargo test used to start with a release-only cache and compile GPUI from scratch.
+  if [[ $1 == scripts/check ]] || {
+    [[ $1 == cargo && ( ${2:-} == check || ${2:-} == test || ${2:-} == clippy ) ]] &&
+    [[ " $* " != *" --release "* && " $* " != *" --profile"* ]];
+  }; then
+    dir=.cache/valerie-checks/$VALERIE_AGENT
+    kind=debug
+  fi
+  ssh "$builder" "bash -s -- clone $dir $kind" <scripts/seed || exit 1
+fi
+# The flake's shell on the build host, as `nix develop -c` gives it, from its environment kept per folder
+# and per flake: a flake evaluation of the dirty tree costs 3-9 s a call. An agent's folder
+# builds release incrementally at opt-level 1 (fast to compile, fine for shots and tests); the
+# user's build is the full release.
+# The user's build waits for no slot, and the lanes' builds give way to it and to the gate's.
+IN_ENV='cd "$1" || exit 1; shift
+if [[ $3 == scripts/check && -n $2 ]]; then
+  export VALERIE_MIRROR=1 VALERIE_CHANGED="$2"
+  git init -q --bare "$PWD/target/check.git" || exit 1
+fi
+profile=$1; shift 2
+first=; case "$PWD" in
+  *-headcheck | *-lead | *-walk) ;;
+  *) if [[ -z $profile ]]; then first=1; else renice -n 10 -p $$ > /dev/null; fi ;;
+esac
+[ "$profile" = incremental ] && export CARGO_PROFILE_RELEASE_INCREMENTAL=true \
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS=6
+key=$(cat flake.nix flake.lock package.nix Cargo.lock nix/gpui.patch browser-host/*.nix | sha256sum | cut -c1-16)
+env=~/.cache/valerie-devenv/shell-$key.sh
+old=~/.cache/valerie-devenv/${PWD##*/}-$key.sh
+if [ ! -s "$env" ] && [ -s "$old" ]; then cp "$old" "$env.$$" && mv "$env.$$" "$env"; fi
+[ -s "$env" ] && . "$env"
+if [[ -z ${VALERIE_CARGO_VENDOR:-} || ! -f $VALERIE_CARGO_VENDOR/config.toml ]]; then
+  mkdir -p "${env%/*}" || exit 1
+  src=$(mktemp -d) || exit 1
+  trap "rm -rf $src" EXIT
+  cp --parents flake.nix flake.lock package.nix Cargo.lock nix/gpui.patch browser-host/*.nix "$src/" &&
+    nix print-dev-env "path:$src" > "$env.$$" && mv "$env.$$" "$env" && . "$env" || exit 1
+fi
+# Use the Nix compiler wrapper so Cargo can reuse its existing dependency artifacts.
+# Keep full debug sections, including on the first link in a fresh agent directory.
+if [[ $profile == incremental && -x ${VALERIE_MOLD:-}/ld.mold ]]; then
+  export PATH="$VALERIE_MOLD:$PATH"
+  export NIX_CFLAGS_LINK="${NIX_CFLAGS_LINK:-} -fuse-ld=mold -Wl,--threads=6"
+fi
+# At most 4 cargo runs at once on the build host: eleven agents building together drove the load to 150
+# and dropped ssh; queued, each build runs at full speed instead.
+if [[ $1 = cargo || ${3:-} = cargo || $1 = scripts/check ]] && [ -z "$first" ]; then
+  while :; do
+    for n in 1 2 3 4; do
+      exec 9>/tmp/valerie-build-slot-$n
+      flock -n 9 && break 2
+    done
+    sleep 2
+  done
+fi
+"$@"; status=$?
+if [[ $status == 0 && $1 == env && ${3:-} == cargo && ${4:-} == build && -n ${CARGO_PROFILE_RELEASE_INCREMENTAL:-} && "$*" == *"build --release -p valerie-server -p valerie --features valerie/live" ]]; then
+  scripts/seed publish || echo "seed: cache refresh failed" >&2
+elif [[ $status == 0 && $1 == scripts/check && $profile == incremental && -d target/debug ]]; then
+  scripts/seed publish auto debug || echo "seed: check cache refresh failed" >&2
+fi
+exit $status'
+# What is built there (target, mobile's build folders) stays. Files are sent by content with fresh
+# mtimes (no times kept), so a file going back to an older version still rebuilds. The staged tree is HEAD + the declared paths (+ .git for the flake).
+own_tree() {
+  local stage=$1 p
+  git archive "${VALERIE_REV:-HEAD}" | tar -x -C "$stage" || return 1
+  if [[ $mirror_git == yes ]]; then cp -a --reflink=auto .git "$stage/" || return 1; fi
+  for p in ${VALERIE_OWN}; do
+    [[ $p != /* && /$p/ != */../* && $p != . ]] || return 1
+    p=${p%/}
+    rm -rf "${stage:?}/$p"
+    if [[ -e $p ]]; then mkdir -p "$stage/$(dirname "$p")" && cp -a "$p" "$stage/$p"; fi
+  done
+}
+changed=
+if [[ $1 == scripts/check ]]; then
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1)
+  changed=$( { git diff --name-only "$base" && git ls-files --others --exclude-standard; } | sort -u)
+  changed=${changed:-no-changes}
+fi
+mirror_git=yes
+extra=(--exclude hosts.json)
+# Worktree .git pointers name the originating machine. Build and check mirrors only need sources.
+if [[ -n ${VALERIE_AGENT:-} && ( $1 == scripts/check || $1 == env || $1 == cargo ) ]]; then
+  mirror_git=no
+  extra+=(--exclude /.git)
+fi
+if [[ -n ${VALERIE_OWN:-} ]]; then
+  stage=$(mktemp -d)
+  trap 'rm -rf "$stage"' EXIT
+  own_tree "$stage" && rsync -rlpc --delete "${extra[@]}" --exclude target --exclude /mobile/.gradle --exclude '/mobile/**/build' "$stage/" "$to$dir/"
+else
+  rsync -rlpc --delete "${extra[@]}" --exclude target --exclude /mobile/.gradle --exclude '/mobile/**/build' ./ "$to$dir/"
+fi && ssh "$builder" "bash -c $(printf %q "$IN_ENV") _ $(printf '%q ' "$dir" "${VALERIE_AGENT:+incremental}" "$changed" "$@")"
+status=$?
+log=~/.local/state/valerie-new/loops.tsv
+mkdir -p "$(dirname "$log")"
+printf '%s\t%s\t%.1f\t%s\n' "$(date -Is)" "$builder${VALERIE_AGENT:+ [$VALERIE_AGENT]} $*" \
+  "$(awk "BEGIN{print $(date +%s.%N) - $start}")" "$status" >>"$log"
+exit $status

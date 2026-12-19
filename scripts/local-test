@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# Exercise an installed local package in a private PID and network namespace, from an empty HOME.
+# scripts/local-test /nix/store/...-valerie-local-0.1.0/bin/valerie /nix/store/.../libexec/valerie-server
+from contextlib import contextmanager
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def event(stream):
+    for line in stream:
+        if line.startswith(b"data: "):
+            return json.loads(line[6:])
+    raise AssertionError("session stream closed")
+
+
+@contextmanager
+def persistent(server, env, path, **settings):
+    path.write_text(json.dumps({"server": {"listen": "127.0.0.1:0", **settings}}))
+    with subprocess.Popen([server], env=env, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            line = child.stderr.readline().strip()
+            assert line.startswith("valerie-server on http://127.0.0.1:"), line
+            yield line.split()[-1]
+        finally:
+            child.terminate()
+
+
+def configured(app, server, env, home, host):
+    # Two ephemeral listeners inside this test's network namespace. A real event stream
+    # verifies the worker URL, allowlist and discovery path, not just JSON decoding.
+    root = home / "xdg"
+    env = dict(env, XDG_CONFIG_HOME=root)
+    path = root / "valerie/hosts.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with persistent(server, env, path) as worker:
+        peers = [{"name": "test-worker", "url": worker}]
+        with persistent(server, env, path, workers=peers) as hub:
+            path.write_text(json.dumps({"desktop": {"hub": hub + "/"}}))
+            out = subprocess.check_output([app, "devices"], env=env, text=True, timeout=8)
+            assert host in out, out
+            with http.open(hub + "/agents", timeout=6) as stream:
+                for _ in range(4):
+                    frame = event(stream)
+                    if frame["type"] == "hosts" and {"name": "test-worker", "up": True} in frame["data"]:
+                        break
+                else:
+                    raise AssertionError("worker not connected")
+    path.write_text('{"server":{"listen":"0.0.0.0:7900"}}')
+    bad = subprocess.run([server], env=env, capture_output=True, text=True, timeout=5)
+    assert bad.returncode == 2 and "clients" in bad.stderr, bad
+    path.write_text('{"desktop":{"hub":"http://user:password@localhost:1234"}}')
+    bad = subprocess.run([app, "devices"], env=env, capture_output=True, text=True, timeout=5)
+    assert bad.returncode == 2 and "password" not in bad.stderr, bad
+    # A named demo server never consults a possibly invalid personal host file.
+    explicit = dict(env, VALERIE_SERVER="http://127.0.0.1:2")
+    assert subprocess.run([app, "devices"], env=explicit, capture_output=True, timeout=5).returncode == 1
+    print("local-test: configured hub and worker, isolated override, unsafe settings rejected")
+
+
+def check(app, server, home):
+    env = dict(HOME=home, PATH=os.environ["PATH"], TOKIO_WORKER_THREADS="2",
+               HTTP_PROXY="http://127.0.0.1:1", VALERIE_LOCAL="http://127.0.0.1:1")
+    host = socket.gethostname().split(".")[0]
+    # Make accidental discovery visible even if this host has no Tailscale.
+    fake = home / "tailscale"
+    fake.write_text('#!/bin/sh\ntouch "$HOME/called"\n')
+    fake.chmod(0o755)
+    env["PATH"] = str(home) + ":" + env["PATH"]
+    devices = subprocess.check_output([app, "devices"], env=env, text=True, timeout=15)
+    assert [line.split()[0] for line in devices.splitlines()] == [host], devices
+    assert not (home / "called").exists()
+    explicit = dict(env, VALERIE_SERVER="http://127.0.0.1:2")
+    assert subprocess.run([app, "devices"], env=explicit, capture_output=True, timeout=5).returncode == 1
+    with subprocess.Popen([server, "--local"], env=env, stdout=subprocess.PIPE, text=True) as child:
+        try:
+            base = child.stdout.readline().strip()
+            assert base.startswith("http://127.0.0.1:")
+            http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for url in (base.rsplit("/", 1)[0] + "/devices", base + f"/hosts/{host}-other/devices"):
+                try:
+                    http.open(url, timeout=5)
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404, e.code
+                else:
+                    raise AssertionError("unexpected access to unconfigured route")
+            with http.open(base + "/agents", timeout=5) as stream:
+                assert event(stream) == {"type": "agents", "data": []}
+                sessions = home / ".claude/sessions"
+                assert not sessions.exists()
+                sessions.mkdir(parents=True)
+                session = {"pid": os.getpid(), "cwd": str(home), "name": "fresh"}
+                (sessions / "agent.json").write_text(json.dumps(session))
+                agents = event(stream)["data"]
+                assert [(a["host"], a["name"]) for a in agents] == [(host, "fresh")], agents
+        finally:
+            child.terminate()
+    configured(app, server, env, home, host)
+    print("local-test: only", host, "listed, private API, first new agent seen")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["--isolated"] or os.getpid() != 1:
+        # Keep real processes, tmux sessions and network services out of the test.
+        os.execvp("unshare", ["unshare", "-Urmpfn", "--mount-proc", "--kill-child",
+                              sys.executable, sys.argv[0], "--isolated", *sys.argv[1:]])
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    with tempfile.TemporaryDirectory() as directory:
+        check(sys.argv[2], sys.argv[3], Path(directory))

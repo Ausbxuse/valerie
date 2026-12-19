@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+# Compare the working tree with the last successful fast check. Include deletions and reverts.
+# The full gate always checks against origin/main and never reads this local cache.
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+paths = subprocess.check_output(["git", "ls-files", "-coz", "--exclude-standard"])
+current = {}
+for name in sorted(set(paths.decode().split("\0"))):
+    p = Path(name)
+    if p.is_file() and not name.startswith(("target/", ".git/")):
+        current[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+current["flake.lock"] = hashlib.sha256((current.get("flake.lock", "") +
+    current.get("scripts/check", "") + current.get("scripts/scope", "") +
+    subprocess.check_output(["rustc", "-vV"], text=True)).encode()).hexdigest()
+last = Path("target/checked.json")
+Path(sys.argv[1]).write_text(json.dumps(current))
+if last.exists():
+    old = json.loads(last.read_text())
+    for name in sorted(old.keys() | current.keys()):
+        if old.get(name) != current.get(name):
+            print(name)
+else:
+    # Establish the baseline once, even if the first call follows a branch switch.
+    print("Cargo.lock")

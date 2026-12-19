@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Regression for an rsync quick check skipping a same-size, same-second agent rebuild.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+printf old > "$dir/app"
+printf new > "$dir/build"
+touch -r "$dir/build" "$dir/app"
+scripts/install-bin "$dir/build" "$dir/app" --backup "" abc123 >/dev/null
+[[ $(cat "$dir/app") == new && $(cat "$dir/app.prev") == old && -x $dir/app ]]
+inode=$(stat -c%i "$dir/app")
+scripts/install-bin "$dir/build" "$dir/app" --backup "" def456
+[[ $(stat -c%i "$dir/app") == "$inode" && $(cat "$dir/app.prev") == old ]]
+[[ $(cat "$dir/app.build") == abc123 ]]
+printf two > "$dir/build"
+scripts/install-bin "$dir/build" "$dir/app" --backup "" def456 >/dev/null
+[[ $(cat "$dir/app.build") == def456 && $(cat "$dir/app.prev.build") == abc123 ]]
+
+# A fresh demo without VALERIE_AGENT must choose the private install and the demo's server.
+# Stub both commands and stop at the install boundary, before any compositor or app starts.
+mkdir "$dir/scripts"
+cp scripts/shot "$dir/scripts/"
+cat >"$dir/scripts/demo" <<'DEMO'
+#!/usr/bin/env bash
+[[ $1 == ensure && $VALERIE_AGENT == lead ]] || exit 1
+echo "demo on http://127.0.0.1:7951"
+DEMO
+cat >"$dir/scripts/run" <<'RUN'
+#!/usr/bin/env bash
+[[ $1 == --install && $VALERIE_AGENT == lead && $VALERIE_SERVER == http://127.0.0.1:7951 ]] || exit 1
+exit 77
+RUN
+chmod +x "$dir/scripts/"{demo,run}
+status=0
+env -u VALERIE_AGENT -u VALERIE_SHOT_SERVER -u VALERIE_SHOT_BIN HOME="$dir" USER="test-$$" \
+  VALERIE_SHOT_ENV=1 VALERIE_SERVER=http://127.0.0.1:9 "$dir/scripts/shot" up --demo || status=$?
+[[ $status == 77 ]]
+
+# A clean checkout never selects a remote build or deploys services. SSH destinations
+# come from per-user data and cannot be interpreted as options or shell expressions.
+(
+  unset VALERIE_HOSTS
+  export XDG_CONFIG_HOME=$dir/xdg
+  [[ -z $(scripts/hosts builder) && $(scripts/hosts deploy) == 0 ]]
+  mkdir -p "$XDG_CONFIG_HOME/valerie"
+  file=$XDG_CONFIG_HOME/valerie/hosts.json
+  echo '{"development":{"builder":"build.example","worker":"worker-a","deploy":true}}' > "$file"
+  [[ $(scripts/hosts builder) == build.example && $(scripts/hosts worker) == worker-a ]]
+  [[ $(scripts/hosts deploy) == 1 ]]
+  echo '{"development":{"builder":"-oProxyCommand=bad","deploy":"false"}}' > "$file"
+  if scripts/hosts builder 2>/dev/null || scripts/hosts deploy 2>/dev/null; then exit 1; fi
+  if VALERIE_HOSTS="$dir/absent" scripts/hosts builder 2>/dev/null; then exit 1; fi
+)

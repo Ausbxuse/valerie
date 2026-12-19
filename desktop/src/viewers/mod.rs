@@ -1,0 +1,38 @@
+//! The file viewers: a PDF's pages, a picture, a video with its sound, a typst source as its PDF;
+//! `ViewerView::open` picks the one for the file.
+
+mod cache;
+pub mod ffmpeg;
+mod fit;
+mod folder;
+mod image_view;
+mod keys;
+mod kind;
+mod layout;
+pub mod mpv;
+mod paper;
+mod pdf;
+mod pdf_draw;
+mod pdf_jump;
+mod pdf_outline;
+mod pdf_ruler;
+mod pdf_text;
+mod pdf_view;
+pub mod pdfium;
+pub mod picture;
+pub mod playback;
+mod prose;
+mod recolor;
+mod refs;
+mod select;
+pub mod stills;
+mod subs;
+mod sync;
+mod tools;
+mod typst;
+pub mod video;
+mod video_play;
+mod video_view;
+pub mod view;
+mod words;
+pub use kind::{Kind, of as kind_of};

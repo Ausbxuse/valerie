@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# The canonical mock workday: ~40 steps a user runs in order through scripts/shot, one screenshot each (NN-what), against the demo world only.
+#   scripts/walk new [OUT]    this tree's app on this VALERIE_AGENT's demo world (scripts/shot up --demo); VALERIE_SHOT_BIN: that build instead
+#   scripts/walk old [OUT]    the old app (iter-864, ~/.local/share/valerie-latest) under a private
+#                             HOME, its hub VALERIE_WALK_HUB (a private old hub on the demo world;
+#                             unset: none), its server address nowhere; never ~/.local/state/valerie
+#   scripts/walk steps        the step table (name, keys) as TSV, for the comparison page
+#   scripts/walk old-env      the old app's private-HOME exports (eval them), as `old` runs it
+#   scripts/walk page DIR     DIR/index.html: per step old | new side by side, its keys, a notes field
+# OUT defaults to ~/.cache/valerie-walk/<now>/<new|old>. Never a real agent: every send, answer
+# and stop goes to the demo's stand-ins (scripts/demo), or nowhere.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+
+# name | keys shown on the page | actions: `;`-separated scripts/shot calls, plus `restart` and `wait S`.
+STEPS=$(cat <<'EOF'
+01-restore|start the app (no arguments)|wait 2
+02-rail|glance at the rail|hover 30 300; wait 1
+03-next-agent|Alt-j|chord alt j
+04-prev-agent|Alt-k|chord alt k
+05-window-2|Alt-w|chord alt w
+06-window-1|Alt-q|chord alt q
+07-long-thread|Alt-p @long Enter|chord alt p; type @long; wait 1; key Return; wait 1
+08-scroll|scroll the thread up|scroll 700 450 -900
+09-bottom|G|key Escape; type G
+10-top|gg|type gg
+11-hints|f|type f
+12-select-copy|Esc, drag over text, Ctrl-c|key Escape; drag 420 300 900 360; chord ctrl c
+13-reply-chip|Alt-p @chat, i, "see @README", Tab, Enter|chord alt p; type @chat; wait 1; key Return; wait 1; type i; type see @READ; wait 1; key Tab; wait 1
+14-reply-sent|Enter|key Return; wait 1.5
+15-ask-single|Alt-p @asks, 1|chord alt p; type @asks; wait 1; key Return; wait 1.5
+16-ask-single-done|1|type 1; wait 1.5
+17-ask-multi|Alt-p @pick, Down, Space|chord alt p; type @pick; wait 1; key Return; wait 1.5; key Down; key space
+18-ask-free|type "plus a note", Enter|type plus a note; key Return; wait 1.5
+19-stop-busy|Alt-p @busy, Esc Esc|chord alt p; type @busy; wait 1; key Return; wait 1.5; key Escape; key Escape; wait 1.5
+20-new-window|Alt-Enter|chord alt Return; wait 1.5
+21-terminal|Alt-d, git log, ls|chord alt d; wait 1.5; type git log --oneline | head -5; key Return; type ls -la; key Return; wait 1
+22-copy-mode|C-f [, k k k|chord ctrl f; type [; type kkk
+23-to-agent|q, Alt-y|type q; chord alt y; wait 1
+24-pick-files|Alt-p|key Escape; chord alt p; wait 1
+25-pick-grep|Alt-p *spring|key Escape; chord alt p; type *spring; wait 1.5
+26-pick-buffers|Alt-p %|key Escape; chord alt p; type %; wait 1
+27-pick-past|Alt-p !|key Escape; chord alt p; type !; wait 1.5
+28-pick-git|Alt-p =|key Escape; chord alt p; type =; wait 1.5
+29-pick-git-log|Alt-p <|key Escape; chord alt p; type <; wait 1.5
+30-pick-git-branch|Alt-p &|key Escape; chord alt p; type &; wait 1.5
+31-pick-agents|Alt-p @|key Escape; chord alt p; type @; wait 1
+32-pick-actions|Alt-p >|key Escape; chord alt p; type >; wait 1
+33-editor|Alt-p @chat Enter, Alt-p spring.rs Enter (a file on the build host)|key Escape; chord alt p; type @chat; wait 1; key Return; wait 1; chord alt p; type spring.rs; wait 1.5; key Return; wait 2.5
+34-vsplit|:vsplit|key Escape; type :vsplit; key Return; wait 1
+35-completion|o, "Spr", Ctrl-n|type oSpr; chord ctrl n; wait 1
+36-note-rich|Esc u, Alt-p Garden Enter|key Escape; type u; chord alt p; type Garden.md; wait 1.5; key Return; wait 2
+37-wiki-link|cursor on [[Home]], gx|type gg; type 2j; type fH; type gx; wait 1.5
+38-task-toggle|Alt-c, x|chord alt c; wait 1; type x; wait 1
+39-backlinks|Alt-p > backlinks|key Escape; chord alt p; type >backlinks; wait 1
+40-browser|Alt-b|key Escape; chord alt b; wait 2
+41-browser-url|o example.org Enter|type o; wait 0.5; type example.org; key Return; wait 3
+42-browser-tab|O wikipedia.org Enter|type O; wait 0.5; type en.wikipedia.org; key Return; wait 3
+43-browser-find|/ example|type /example; key Return; wait 1
+44-review|Alt-p @chat Enter, R|key Escape; chord alt p; type @chat; wait 1; key Return; wait 1; type R; wait 1.5
+45-overview|Alt-Tab|key Escape; chord alt Tab; wait 1.5
+46-agent-pane|Esc, Alt-s|key Escape; chord alt s; wait 1.5
+47-keys|F1|key F1; wait 1
+48-settings|Esc, Ctrl-,|key Escape; chord ctrl comma; wait 1
+49-new-task|Esc, Alt-i|key Escape; chord alt i; wait 1
+50-rename|Esc, Ctrl-Shift-p rename window, "walk"|key Escape; chord ctrl+shift p; type rename window; wait 1; key Return; wait 0.5; type walk; key Return; wait 1
+51-close-window|Alt-Shift-a|chord alt+shift a; wait 1
+52-inbox|Esc, Alt-o|key Escape; chord alt o; wait 1.5
+53-restart|quit and start again: restored?|key Escape; restart; wait 2
+EOF
+)
+
+case ${1:-} in
+  steps) printf '%s\n' "$STEPS" | awk -F'|' '{print $1 "\t" $2}'; exit 0 ;;
+  page) # DIR holding old/ and new/: DIR/index.html, per step old | new at the same size, its keys, notes.
+    printf '%s\n' "$STEPS" | python3 -I -c '
+import html, os, sys
+d = sys.argv[1]; rows = []
+for line in sys.stdin:
+    name, keys = line.rstrip("\n").split("|")[:2]
+    def cell(w):
+        f = w + "/" + name + ".png"
+        if not os.path.exists(d + "/" + f):
+            return "<div class=none>not run</div>"
+        return "<a href=" + f + "><img src=" + f + " loading=lazy></a>"
+    rows.append("<section><h2>" + html.escape(name) + " <kbd>" + html.escape(keys) + "</kbd></h2>"
+                "<div class=pair><figure>" + cell("old") + "<figcaption>old (iter-864)</figcaption></figure>"
+                "<figure>" + cell("new") + "<figcaption>new</figcaption></figure></div>"
+                "<textarea placeholder=notes></textarea></section>")
+open(f"{d}/index.html", "w").write("""<!doctype html><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Walk: old vs new</title>
+<style>body{margin:0 16px;font:14px system-ui;background:#111;color:#ddd}h2{font-size:15px;margin:24px 0 8px}
+kbd{font:13px monospace;color:#aaa;margin-left:12px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+figure{margin:0}img,.none{width:100%;aspect-ratio:1400/900;border:1px solid #333;display:block;object-fit:contain}
+.none{display:grid;place-items:center;color:#777}figcaption{font-size:12px;color:#888}
+textarea{width:100%;min-height:48px;margin-top:6px;background:#1a1a1a;color:#ddd;border:1px solid #333}</style>
+<h1>Walk: old vs new</h1>""" + "".join(rows))
+' "$2"; echo "$2/index.html"; exit 0 ;;
+  new|old) which=$1 ;;
+  old-env) which=old-env ;;  # (scripts/pixdiff) the old app's exports, to eval
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac
+out=${2:-$HOME/.cache/valerie-walk/$(date +%Y%m%d-%H%M%S)/$which}
+export VALERIE_AGENT=${VALERIE_AGENT:-walk}
+
+old_env() {  # the old app's private HOME, wrapper and screen, exported
+  # Its own screen, and a wrapper that gives the old app a private HOME (state, config, vault,
+  # ~/.claude) so nothing of the user's is read or written and no real hub or server is reached.
+  mkdir -p "$HOME/.cache/valerie-walk/old-home/Valkrie"
+  # The demo world's sample vault, so the notes steps open the same notes.
+  scp -rq "$builder:/tmp/valerie-demo-$VALERIE_AGENT/home/Valkrie/." "$HOME/.cache/valerie-walk/old-home/Valkrie/" || true
+  export VALERIE_AGENT=$VALERIE_AGENT-old
+  P=$HOME/.cache/valerie-walk/old-home; mkdir -p "$P/.config/valerie"
+  printf '[server]\nurl = "http://127.0.0.1:9"\n[agent_hub]\nurl = "%s"\n' \
+    "${VALERIE_WALK_HUB:-off}" > "$P/.config/valerie/config.toml"
+  w=$P/run-old; printf '#!/bin/sh\n# The old app under a private HOME (scripts/walk).\nexport HOME=%s XDG_CONFIG_HOME=%s/.config XDG_STATE_HOME=%s/.local/state XDG_CACHE_HOME=%s/.cache XDG_DATA_HOME=%s/.local/share VALERIE_AGENT_HUB=%s\nunset CLAUDE_CONFIG_DIR CODEX_HOME VALKRIE_VAULT VAULT VALERIE_CONFIG\ncd "$HOME"\nexec %s "$@"\n' \
+    "$P" "$P" "$P" "$P" "$P" "${VALERIE_WALK_HUB:-off}" "$HOME/.local/share/valerie-latest/bin/valerie" > "$w"
+  chmod +x "$w"
+  export VALERIE_SHOT_BIN=$w VALERIE_SERVER=http://127.0.0.1:9
+}
+[ "$which" = old-env ] && { old_env >&2; declare -p VALERIE_AGENT VALERIE_SHOT_BIN VALERIE_SERVER | sed "s/^declare -x/export/"; exit 0; }
+mkdir -p "$out"
+[ "$which" = old ] && old_env
+
+shot() { scripts/shot "$@" > /dev/null; }
+run() {  # one action of a step
+  read -r -a a <<< "$1"
+  case ${a[0]:-} in
+    '') ;;
+    wait) sleep "${a[1]}" ;;
+    restart) shot down; shot up ;;
+    type) shot type "${1#type }" ;;
+    *) shot "${a[@]}" ;;
+  esac
+}
+
+if [ "$which" = new ]; then
+  shot up --demo
+  # Later restarts run the build just installed, without building again.
+  export VALERIE_SHOT_BIN=${VALERIE_SHOT_BIN:-$HOME/.local/share/valerie-new/$VALERIE_AGENT/valerie}
+  VALERIE_SERVER=$(cat "/tmp/valerie-shot-$USER-$VALERIE_AGENT/server"); export VALERIE_SERVER
+else
+  shot up
+fi
+while IFS='|' read -r name keys acts; do
+  [ -n "$name" ] || continue
+  IFS=';' read -r -a list <<< "$acts"
+  for x in "${list[@]}"; do run "$(sed 's/^ *//; s/ *$//' <<< "$x")" || echo "walk: $name: '$x' failed" >&2; done
+  sleep 0.6; cp "$(scripts/shot shot "walk-$VALERIE_AGENT-$name")" "$out/$name.png"
+  echo "$name"
+done <<< "$STEPS"
+shot down
+echo "walk: $out"

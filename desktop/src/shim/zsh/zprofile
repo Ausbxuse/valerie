@@ -1,0 +1,4 @@
+if [[ -n $_valerie_user ]]; then ZDOTDIR=$_valerie_user; else unset ZDOTDIR; fi
+[[ -r ${ZDOTDIR:-$HOME}/.zprofile ]] && source ${ZDOTDIR:-$HOME}/.zprofile
+_valerie_user=${ZDOTDIR-}
+ZDOTDIR=$_valerie_zdot

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# How evenly the conversation scrolls, old app (iter-864) against new, measured the same way on
+# both: the same demo thread (demo-long), the same touchpad swipes, and per presented frame the
+# content's on-screen shift (scripts/framecap.py's captures, scripts/framemotion.py).
+#   scripts/smooth new|old OUT   start the app on a 2560x1600@240 test screen, run the swipes, keep
+#                                each one's capture and summary in OUT/<app>/ (the screen goes down after)
+#   scripts/smooth table OUT     old and new side by side, per swipe
+# new runs VALERIE_SHOT_BIN (default: this tree's build, as scripts/shot; on the build host give a built
+# binary); old runs iter-864
+# (VALERIE_OLD_BIN, default the workstation's ~/.local/share/valerie-latest/bin/valerie) on scripts/oldhub's
+# private hub (from the workstation through its tunnel). Runs on the build host or the workstation (their test screens).
+# SMOOTH_WARM=1 scrolls the whole thread through first (every row measured and drawn once).
+# Single runs vary by +-15 missed frames: compare three of each.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+builder=$(scripts/hosts builder) || exit 2
+builder=${builder:-$(hostname)}
+[ -n "${IN_NIX_SHELL:-}" ] || exec nix develop .#tools -c "$0" "$@"  # VALERIE_WAYLAND_XML
+export VALERIE_AGENT=${VALERIE_AGENT:-smooth}
+which=${1:-}; out=${2:-}
+[ -n "$out" ] || { sed -n '2,14p' "$0"; exit 2; }
+py() {  # numpy and pywayland, from nixpkgs (the flake's shell has neither numpy nor screencopy)
+  nix shell --impure --expr 'let p = (builtins.getFlake "nixpkgs").legacyPackages.x86_64-linux;
+    in p.python3.withPackages (q: [q.numpy q.pywayland])' -c python3 -I "$@"
+}
+if [ "$which" = table ]; then py scripts/framemotion.py --table "$out"; exit; fi
+R=/tmp/valerie-shot-$USER-$VALERIE_AGENT; O=$out/$which; mkdir -p "$O"
+store() { nix build --no-link --print-out-paths "nixpkgs#$1" | head -1; }
+export VALERIE_SCREENCOPY_XML=$(store wlr-protocols)/share/wlr-protocols/unstable/wlr-screencopy-unstable-v1.xml
+export VALERIE_DMABUF_XML=$(store wayland-protocols)/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml
+export VALERIE_GBM=$(store libgbm)/lib/libgbm.so.1
+export VALERIE_SHOT_MODE='2560x1600@240Hz scale 2'
+# The old app as a link in the session's folder, so scripts/shot down (scripts/kill-ours) knows it.
+mkdir -p "$R"; ln -sfn "${VALERIE_OLD_BIN:-$HOME/.local/share/valerie-latest/bin/valerie}" "$R/valerie-old"
+up() {  # the app, fresh (no saved windows), on demo-long, sixth in the rail of both
+  case $which in
+    new) scripts/shot up --demo > /dev/null ;;
+    old) # iter-864 under a private HOME, pointed at the private hub only (as scripts/walk's old).
+      P=$HOME/.cache/valerie-smooth/old-home; rm -rf "$P"; mkdir -p "$P/.config/valerie"
+      printf '[server]\nurl = "http://127.0.0.1:9"\n[agent_hub]\nurl = "%s"\n' "$hub" > "$P/.config/valerie/config.toml"
+      printf '#!/bin/sh\nexport HOME=%s XDG_CONFIG_HOME=%s/.config XDG_STATE_HOME=%s/.local/state XDG_CACHE_HOME=%s/.cache XDG_DATA_HOME=%s/.local/share VALERIE_AGENT_HUB=%s\nunset CLAUDE_CONFIG_DIR CODEX_HOME VALKRIE_VAULT VAULT VALERIE_CONFIG\ncd "$HOME"\nexec %s "$@"\n' \
+        "$P" "$P" "$P" "$P" "$P" "$hub" "$R/valerie-old" > "$P/run-old"
+      chmod +x "$P/run-old"
+      VALERIE_SHOT_BIN=$P/run-old VALERIE_SERVER=http://127.0.0.1:9 scripts/shot up > /dev/null ;;
+  esac
+  sleep 2; scripts/shot click 27 224 > /dev/null; sleep 3
+}
+case $which in
+  new) ;;
+  old) if [ "$(hostname)" = "$builder" ]; then hub=http://127.0.0.1:$(scripts/oldhub up | tail -1)
+    else hub=$(scripts/oldhub tunnel | tail -1); fi ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
+esac
+trap 'scripts/shot down; [ "$which" = old ] && scripts/oldhub down' EXIT
+export XDG_RUNTIME_DIR=$R WAYLAND_DISPLAY=wayland-1
+# The frame log's lines (new: VALERIE_FRAME_LOG's file; old: valerie::frames in its stderr).
+flog() { if [ "$which" = new ]; then cat "$O/frames.log"; else grep -a 'valerie::frames] frames:' "$R/app.log" || true; fi; }
+# One swipe: with CAP, the conversation's left strip captured while it runs and the glide after
+# it; the frame log's lines meanwhile go to NAME.frames.
+# the build host is shared: other agents' builds take every core and the clocks with them. Each swipe waits
+# (up to 10 min) for three seconds in a row with the machine under 15 % busy, and notes the load.
+busy() { awk '/^cpu /{print $2+$3+$4+$7+$8, $5+$6}' /proc/stat; }
+quiet() {
+  local a b i n=0
+  for i in $(seq 600); do
+    a=$(busy); sleep 1; b=$(busy)
+    set -- $a $b
+    if [ $(( ($3 - $1) * 100 / ($3 - $1 + $4 - $2 + 1) )) -lt 15 ]; then n=$((n + 1)); else n=0; fi
+    [ $n -ge 3 ] && return 0
+  done
+}
+swipe() {  # NAME DY MS
+  quiet; cut -d' ' -f1 /proc/loadavg > "$O/$1.load"
+  local n; n=$(flog | wc -l)
+  if [ -n "$cap" ]; then
+    py scripts/framecap.py "$R/gen" "$O/$1.npz" 62 44 96 650 $(($3 / 1000 + 3)) > "$O/$1.cap" 2>&1 &
+    for _ in $(seq 200); do grep -q ready "$O/$1.cap" 2> /dev/null && break; sleep 0.05; done
+  fi
+  scripts/shot swipe 320 400 "$2" "$3" 120 > /dev/null
+  if [ -n "$cap" ]; then wait; else sleep 2.5; fi
+  flog | tail -n +$((n + 1)) > "$O/$1${cap:+.cap}.frames"
+}
+swipes() {
+  # SMOOTH_WARM=1: every row measured first (the whole thread scrolled through, back to its end)
+  if [ -n "${SMOOTH_WARM:-}" ]; then
+    scripts/shot swipe 320 400 -40 2500 120 > /dev/null; sleep 1
+    scripts/shot swipe 320 400 40 2600 120 > /dev/null; sleep 1
+  fi
+  # The first swipe up from the bottom goes over rows never measured; the later ones over measured.
+  swipe up-first -12 1000
+  swipe up-more -12 600
+  swipe down 12 1000
+  swipe up-again -12 1000
+  swipe down-fast 30 300
+  swipe up-fast -30 300
+}
+# Twice from a fresh start: the frame rate as the app runs alone (a capture slows the old app's
+# frames), then each frame's motion as captured.
+export VALERIE_FRAME_LOG=$O/frames.log; : > "$O/frames.log"
+cap= ; up; scripts/shot shot "smooth-$which" > /dev/null; cp ~/.cache/valerie-shots/"smooth-$which".png "$O/start.png"
+swipes; scripts/shot down
+cap=1; up; swipes
+py scripts/framemotion.py --dir "$O"

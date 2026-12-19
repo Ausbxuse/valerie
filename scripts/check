@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# The one check before every commit: line limits, fmt, clippy and tests of the crates you changed.
+# Fails on any error; prints crate sizes as information only (never a target).
+#   scripts/check         changed crates (vs origin/main, plus uncommitted and untracked files)
+#   scripts/check --fast  format and test affected crates since last green run, defer clippy and UI smoke
+#   scripts/check --all   every crate
+#   scripts/check --smoke also scripts/smoke (the default when desktop/ changed)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Needs the flake's toolchain; re-enter through it when run from a plain shell.
+if [[ -z ${VALERIE_CARGO_VENDOR:-} ]]; then exec nix develop -c "$0" "$@"; fi
+
+members=$(awk '/^members/{on=1} on{print} on&&/]/{exit}' Cargo.toml | grep -o '"[^"]*"' | tr -d '"')
+
+if [[ ${VALERIE_MIRROR:-} == 1 ]]; then
+  changed=${VALERIE_CHANGED:?}
+  export GIT_DIR=$PWD/target/check.git GIT_WORK_TREE=$PWD
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1)
+  changed=$( { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+fi
+
+if [[ " $* " == *" --fast "* ]]; then
+  mkdir -p target
+  snapshot=$(mktemp target/check.XXXXXXXX)
+  trap 'rm -f "$snapshot"' EXIT
+  changed=$(scripts/scope "$snapshot")
+fi
+
+if [[ " $* " == *" --all "* ]] || grep -qE '^(Cargo\.(toml|lock)|flake\.(nix|lock)|clippy\.toml)$|^(proto|browser-wire|vendor|\.cargo)/' <<<"$changed"; then
+  crates=$members
+else
+  crates=$(for m in $members; do grep -q "^$m/" <<<"$changed" && echo "$m"; done || true)
+fi
+
+fail=0
+scripts/install-test || fail=1
+scripts/map --check --limits --counts || fail=1
+# Duplicates may only go down: scripts/dupes.max is the ceiling, lowered as copies are shared.
+dupes=$(scripts/dupes | grep -c '^dupes: [0-9]* lines' || true); max=$(cat scripts/dupes.max)
+if (( dupes > max )); then scripts/dupes || true; echo "check: $dupes duplicates (max $max): share them"; fail=1
+elif (( dupes < max )); then echo "check: $dupes duplicates, below the ceiling: write $dupes to scripts/dupes.max"; fi
+# Keep the temporary mirror index out of tests that create their own git repositories.
+if [[ ${VALERIE_MIRROR:-} == 1 ]]; then unset GIT_DIR GIT_WORK_TREE; fi
+if [[ -n "$crates" ]]; then
+  pkgs=()
+  for m in $crates; do pkgs+=(-p "$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$m/Cargo.toml" | head -1)"); done
+  echo "check: ${crates//$'\n'/ }"
+  cargo fmt --check "${pkgs[@]}" || { echo "check: run cargo fmt"; fail=1; }
+  if [[ " $* " == *" --fast "* ]]; then
+    # Test-only binaries can link without hundreds of MB of debug symbols. Keep assertions.
+    if (( fail == 0 )); then
+      cargo test --config profile.test.package.valerie.debug=0 -q "${pkgs[@]}" || fail=1
+    fi
+  else
+    cargo clippy -q "${pkgs[@]}" --all-targets -- -D warnings -D clippy::too_many_lines || fail=1
+    cargo test -q "${pkgs[@]}" || fail=1
+  fi
+else
+  echo "check: no crate changed"
+fi
+
+# Smoke needs a workstation display. An explicit request also works on headless machines.
+if [[ " $* " == *" --smoke "* ]]; then
+  scripts/smoke || fail=1
+elif [[ " $* " != *" --fast "* ]] && grep -q '^desktop/' <<<"$changed"; then
+  if [[ $(hostname) == "$(scripts/hosts builder)" || ( -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} ) ]]; then
+    echo "check: run scripts/smoke on a workstation with a display"
+  else
+    scripts/smoke || fail=1
+  fi
+fi
+
+if [[ $fail == 0 && -n ${snapshot:-} ]]; then mv "$snapshot" target/checked.json; fi
+(( fail == 0 )) && echo "check: ok" || { echo "check: FAILED"; exit 1; }

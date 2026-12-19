@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# Writes ARCHITECTURE.md's tree from each file's first purpose line and the routes from proto.
+# --check compares without writing. --limits checks every source in the same pass.
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PAGE = ROOT / "ARCHITECTURE.md"
+
+
+def purpose(path):
+    prefix = "//!" if path.suffix == ".rs" else "# "
+    with path.open() as src:
+        if path.suffix == ".kt":
+            line = ""
+            for line in src:
+                if line.strip() and not line.startswith(("package ", "import ")):
+                    break
+            if line.startswith("/**"):
+                body = line + "".join(src)
+                return " ".join(re.sub(r"^\s*\* ?", "", l) for l in
+                                body[3:].split("*/", 1)[0].strip().splitlines())
+            prefix = "//"
+            src.seek(0)
+        elif prefix == "# ":
+            next(src, None)
+        words = []
+        for line in src:
+            if path.suffix == ".kt" and not words and (not line.strip() or line.startswith(("package ", "import "))):
+                continue
+            if not line.startswith(prefix):
+                break
+            words.append(line[len(prefix):].removeprefix(" ").rstrip("\n"))
+        return " ".join(words)
+
+
+def tree():
+    names = subprocess.check_output(["git", "ls-files", "-coz", "--exclude-standard"], cwd=ROOT)
+    failed = False
+    counts = dict.fromkeys(["proto", "server", "desktop", "browser-wire"], 0)
+    total = 0
+    for raw in sorted(set(names.split(b"\0"))):
+        name = raw.decode()
+        path = ROOT / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        if "--counts" in sys.argv and not name.endswith(".lock"):
+            lines = path.read_bytes().count(b"\n")
+            total += lines
+            crate = name.split("/")[0]
+            if name.endswith(".rs") and crate in counts:
+                counts[crate] += lines
+        if name.startswith("vendor/"):
+            continue
+        if "--limits" in sys.argv and path.suffix in (".rs", ".kt", ".py", ".sh", ".nix"):
+            n = path.read_bytes().count(b"\n")
+            if n > 300:
+                failed |= n > 450
+                print(f"check: {name} has {n} lines (max 450)", file=sys.stderr)
+        if path.suffix not in (".rs", ".kt") and not re.fullmatch(r"scripts/([^.]*|.*\.py)", name):
+            continue
+        sentence = re.sub(r"\. .*", ".", purpose(path)).rstrip()
+        if not sentence:
+            sys.exit(f"map: {name} has no purpose line")
+        yield f"{name:<34} {sentence}"
+    if "--counts" in sys.argv:
+        for k, v in [*counts.items(), ("total", total)]:
+            print(f"{k:<12}{v:6} lines")
+    if failed:
+        sys.exit("check: split files over 450 lines")
+    yield "vendor/gpui_linux, emoji-runs     upstream gpui's Linux backend with valerie-old's patches (idle frames, IME, colour emoji); not ours"
+
+
+def wire():
+    docs = []
+    for line in (ROOT / "proto/src/routes.rs").read_text().splitlines():
+        if line.lstrip().startswith("///"):
+            docs.append(line.lstrip()[3:].removeprefix(" "))
+            continue
+        if m := re.search(r'pub const [A-Z_]+: &str = "([^"]*)"', line):
+            yield f"- `{m[1]}`" + (": " + " ".join(docs) if docs else "")
+        docs = []
+
+
+before = page = PAGE.read_text()
+for tag, lines in [("map", ["```", *tree(), "```"]), ("wire", wire())]:
+    start, end = f"<!-- {tag} -->", f"<!-- /{tag} -->"
+    top, rest = page.split(start)
+    _, bottom = rest.split(end)
+    page = top + start + "\n" + "\n".join(lines) + "\n" + end + bottom
+if "--check" in sys.argv:
+    if before != page:
+        sys.exit("map: ARCHITECTURE.md is out of date: run scripts/map")
+else:
+    PAGE.write_text(page)

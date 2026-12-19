@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Agent Dots (gnome/agent-dots) in a private headless GNOME Shell: its own dbus, dconf, data and runtime folders, following a fake /agents stream; checks the dots' colours before and after the stream's change. Never the user's session or agents.
+#   scripts/dots [OUT]   OUT (default ~/.cache/valerie-shots/dots): dots-1.png, dots-2.png
+set -euo pipefail
+cd "$(dirname "$0")/.."
+OUT=${1:-$HOME/.cache/valerie-shots/dots}; mkdir -p "$OUT"
+G=$(mktemp -d); R=/tmp/dots-$$  # (a Wayland socket's path must stay under 108 bytes)
+trap 'kill $FAKE 2>/dev/null; rm -rf "$G" "$R"' EXIT
+mkdir -p "$G"/{config,cache,state} "$G/data/gnome-shell/extensions/unsafe@dots"; mkdir -m 700 "$R"
+cp -r gnome/agent-dots "$G/data/gnome-shell/extensions/agent-dots@local"
+# The test session's screenshots need unsafe mode; this helper exists only in that session.
+echo '{"uuid":"unsafe@dots","name":"unsafe","description":"test session","shell-version":["46","47","48","49","50"]}' \
+  >"$G/data/gnome-shell/extensions/unsafe@dots/metadata.json"
+echo "import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+export default class U extends Extension { enable() { global.context.unsafe_mode = true; } disable() {} }" \
+  >"$G/data/gnome-shell/extensions/unsafe@dots/extension.js"
+export XDG_CONFIG_HOME=$G/config XDG_DATA_HOME=$G/data XDG_CACHE_HOME=$G/cache XDG_STATE_HOME=$G/state XDG_RUNTIME_DIR=$R
+unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
+export VALERIE_SERVER=http://127.0.0.1:17901 VALERIE_LOCAL=
+python3 -I scripts/dots_world.py serve 17901 8 & FAKE=$!
+dbus-run-session -- bash -c '
+  gsettings set org.gnome.shell disable-user-extensions false
+  gsettings set org.gnome.shell enabled-extensions "[\"agent-dots@local\", \"unsafe@dots\"]"
+  gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+  gnome-shell --headless --virtual-monitor 1280x720 --wayland-display dots-wl >"$XDG_STATE_HOME/shell.log" 2>&1 & SH=$!
+  shot() { gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
+    --method org.gnome.Shell.Screenshot.Screenshot false false "$1" >/dev/null; }
+  sleep 6; shot "'"$OUT"'/dots-1.png"
+  sleep 6; shot "'"$OUT"'/dots-2.png"
+  kill $SH; wait $SH 2>/dev/null || true' 2>/dev/null
+nix-shell -p 'python3.withPackages(p: [p.pillow])' --run \
+  "python3 -I scripts/dots_world.py check $OUT/dots-1.png busy,waiting,idle,busy,idle $OUT/dots-2.png idle,busy,idle,waiting,waiting"

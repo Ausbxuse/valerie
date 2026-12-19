@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Ends test processes, and only those: a PID whose command line or environment names DIR.
+#   scripts/kill-ours DIR/ PID...    DIR/: a test session's own folder, with its closing slash
+# Any other PID is left alone and named: a kept pid file outlives a reboot, a port gets reused,
+# and by then the number can be the user's own program.
+set -euo pipefail
+dir=$1; shift
+case $dir in /tmp/valerie-*/) ;; *) echo "kill-ours: not a test folder: $dir" >&2; exit 2 ;; esac
+for pid in "$@"; do
+  [ -d "/proc/$pid" ] || continue
+  if cat "/proc/$pid/cmdline" "/proc/$pid/environ" 2> /dev/null | tr '\0' '\n' | grep -F -- "$dir" > /dev/null; then
+    kill "$pid" 2> /dev/null || true
+  else
+    echo "kill-ours: left $pid alone, not of $dir: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-80)" >&2
+  fi
+done

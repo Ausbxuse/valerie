@@ -1,0 +1,8 @@
+/* Light top bar: the tmux workbench light window-number colours
+   (theme-light.conf). */
+@import url("stylesheet.css");
+
+.agent-dot { background-color: #626b5e; }
+.agent-dot.busy { background-color: #2a6e99; }
+.agent-dot.waiting { background-color: #7e5f0e; }
+.agent-dots-host { color: #6a6a70; }

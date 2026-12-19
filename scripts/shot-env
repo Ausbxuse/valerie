@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Reuse the flake's tools across commands. Cache just the tool paths, never session variables.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+key=$(cat flake.nix flake.lock package.nix browser-host/*.nix | sha256sum | cut -c1-16)
+file=$HOME/.cache/valerie-devenv/shot-$key
+mkdir -p "${file%/*}"
+if [[ ! -s $file ]]; then
+  nix develop .#tools -c bash -ec '
+    printf "export %s=%q\n" PATH "$PATH" LD_LIBRARY_PATH "$LD_LIBRARY_PATH" \
+        VALERIE_FONT_DIRS "$VALERIE_FONT_DIRS" VALERIE_WAYLAND_XML "$VALERIE_WAYLAND_XML" \
+        VALERIE_VPOINTER_XML "$VALERIE_VPOINTER_XML"
+    printf "export VALERIE_SHOT_PYTHON=%q\n" "$(command -v python3)"
+  ' >"$file.$$"
+  mv "$file.$$" "$file"
+fi
+source "$file"
+if [[ ! -x $VALERIE_SHOT_PYTHON || ! -f $VALERIE_WAYLAND_XML ]] || ! command -v sway >/dev/null; then
+  rm -f "$file"
+  exec nix develop .#tools -c scripts/shot "$@"
+fi
+export VALERIE_SHOT_ENV=1
+exec scripts/shot "$@"

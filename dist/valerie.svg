@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- valerie app icon: the noir window (#111012) with a reading column of three
+     lines and the accent (#ff5c7c) block cursor. No text. 128 px grid, GNOME-style
+     margin (8 px) so it sits with the other rounded-square icons in the dock. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1a1d"/>
+      <stop offset="1" stop-color="#111012"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#28262a" stroke-width="1"/>
+  <!-- top bar hairline -->
+  <rect x="24" y="30" width="80" height="2" rx="1" fill="#28262a"/>
+  <!-- the reading column -->
+  <rect x="34" y="46" width="60" height="7" rx="3.5" fill="#efedee"/>
+  <rect x="34" y="62" width="48" height="7" rx="3.5" fill="#adaaac"/>
+  <rect x="34" y="78" width="28" height="7" rx="3.5" fill="#7d7a7d"/>
+  <!-- block cursor -->
+  <rect x="67" y="74" width="12" height="15" rx="2" fill="#ff5c7c"/>
+</svg>

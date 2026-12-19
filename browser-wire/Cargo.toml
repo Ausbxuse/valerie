@@ -1,0 +1,12 @@
+[package]
+name = "browser-wire"
+version = "0.1.0"
+# not inherited: browser-host (its own workspace, and nix package) builds it too
+edition = "2024"
+license = "MIT"
+description = "The pipe protocol between valerie and valerie-browser (its CEF host process): commands, events, frames (pure, no GPUI, no CEF)."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"

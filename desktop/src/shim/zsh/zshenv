@@ -1,0 +1,15 @@
+# valerie term-first (generated): his zsh start-up, then the nvim/yazi shims.
+# (his files are sourced here at the top level, not in a function: a `typeset`
+# in them would be local to it)
+_valerie_zdot=$ZDOTDIR
+if [[ -n ${VALERIE_ZDOTDIR-} ]]; then ZDOTDIR=$VALERIE_ZDOTDIR; else unset ZDOTDIR; fi
+unset VALERIE_ZDOTDIR
+_valerie_user=${ZDOTDIR-}
+if [[ -n $_valerie_user ]]; then ZDOTDIR=$_valerie_user; else unset ZDOTDIR; fi
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+_valerie_user=${ZDOTDIR-}
+ZDOTDIR=$_valerie_zdot
+# a `zsh -c` (tmux runs `exec -l zsh` through one): the zsh it starts comes here too
+if [[ ! -o interactive && ! -o login ]]; then
+  export VALERIE_ZDOTDIR=$_valerie_user ZDOTDIR=$_valerie_zdot
+fi

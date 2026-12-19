@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# The desktop app on a private headless screen on the workstation, driven like a user: keys, pointer, screenshots. Never the user's session; never sends anything by itself.
+#   scripts/shot up [AGENT]   build and install (scripts/run --install), start the screen and app; with
+#                             VALERIE_AGENT set it always talks to that agent's demo world (below)
+#   scripts/shot up --demo [AGENT]   the same against this VALERIE_AGENT's scripts/demo world on
+#                             the build host (started only when it is not already up and healthy)
+#   scripts/shot patch [--shot NAME] | tweak NAME=PX ... | reset | geom [--gap A B]
+#   scripts/shot reload [--shot NAME]   rebuild and wait for the installed app's paint
+#   SHOT_COMPOSITOR=gnome scripts/shot up --demo   private GNOME Shell, via scripts/gshot
+#   scripts/shot type TEXT | key NAME | shot NAME | down
+#   scripts/shot click X Y | hover X Y | scroll X Y DY | hscroll X Y DX   the pointer at (X, Y) logical px; scroll:
+#                             DY px of touchpad scroll (> 0 moves the content up, like a finger up)
+#   scripts/shot swipe X Y DY MS HZ   a long steady touchpad scroll: DY px a frame, HZ frames a second, for MS
+#                             ms (frame rates: with VALERIE_SHOT_MODE='2560x1600@240Hz scale 2', VALERIE_FRAME_LOG=1)
+#   scripts/shot notch X Y N MS  N mouse-wheel notches (> 0 scrolls down), MS ms apart
+#   scripts/shot drag X1 Y1 X2 Y2   press at (X1, Y1), move to (X2, Y2), release (drag and drop)
+#   scripts/shot chord MODS KEY   a key with modifiers held: chord alt h, chord alt+shift l
+#   scripts/shot hold MODS KEY S  the same, the modifiers kept down S seconds (returns at once)
+#   scripts/shot press KEY S      the key itself kept down S seconds: the app's auto-repeat (returns at once)
+# VALERIE_SERVER points the app at another server (a test one); VALERIE_SHOT_BIN runs that build
+# instead of building this tree. Shots go to ~/.cache/valerie-shots.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# A bare --demo must never build into the daily install or inherit a real server.
+if [[ ${1:-} == up && ${2:-} == --demo ]]; then export VALERIE_AGENT=${VALERIE_AGENT:-lead}; fi
+case ${1:-} in geom|patch|tweak|reset) exec scripts/live "$@" ;; esac
+[[ -n ${VALERIE_WAYLAND_XML:-}${VALERIE_SHOT_ENV:-} ]] || exec scripts/shot-env "$@"
+# One screen per agent (VALERIE_AGENT), so agents never stop each other's sessions.
+[[ ${VALERIE_AGENT:-lead} =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 2
+R=/tmp/valerie-shot-$USER-${VALERIE_AGENT:-lead}; out=~/.cache/valerie-shots; mkdir -p "$out"
+[[ ! -L $R && ( ! -e $R || -O $R ) ]] || exit 2
+# TMUX_TMPDIR: the app's terminals run on a private tmux in $R, never the user's real ones.
+export XDG_RUNTIME_DIR=$R WAYLAND_DISPLAY=wayland-1 TMUX_TMPDIR=$R; unset DISPLAY TMUX
+# The app's state, cache and data in the session's own folders: a test app must never write the
+# user's real ~/.local/state/valerie (browser history and bookmarks, shared with the old app),
+# emoji recents, recent files or caches. Data stays: nvim keeps its plugins there.
+export XDG_STATE_HOME=$R/state XDG_CACHE_HOME=$R/cache
+# A window's shell on another host (an agent's on the build host) uses the demo's private tmux there, never his own.
+export VALERIE_TERM_TMUX_SOCKET=/tmp/valerie-demo-${VALERIE_AGENT:-lead}/tmux
+# And an nvim on another host keeps its state in the demo world there (scripts/shot-ssh).
+export VALERIE_NVIM_THERE=/tmp/valerie-demo-${VALERIE_AGENT:-lead}/nvim VALERIE_TERM_SSH=$PWD/scripts/shot-ssh
+# Only the Intel GPU (the workstation is a laptop): sway, EGL and Vulkan never open the NVIDIA one, so test
+# screens don't wake it from its sleep.
+D=/run/opengl-driver/share
+# One fixed theme, so shots compare with each other and smoke's crops (which read a dark ground);
+# "auto" would follow whatever the desktop portal answers.
+export VALERIE_THEME=${VALERIE_THEME:-dark}
+export WLR_DRM_DEVICES=/dev/dri/card0 __EGL_VENDOR_LIBRARY_FILENAMES=$D/glvnd/egl_vendor.d/50_mesa.json \
+  VK_DRIVER_FILES=$D/vulkan/icd.d/intel_icd.x86_64.json __GLX_VENDOR_LIBRARY_NAME=mesa
+start=$(date +%s.%N)
+# Input to a session that isn't up (another VALERIE_AGENT's, e.g. walk old-env's NAME-old) says
+# so instead of losing the keys.
+case ${1:-} in type|key|chord|hold|press|click|hover|scroll|hscroll|swipe|notch|drag|shot)
+  [ -S "$R/wayland-1" ] || { echo "shot: no screen for VALERIE_AGENT=${VALERIE_AGENT:-lead} ($R): run shot up" >&2; exit 1; } ;;
+esac
+if [[ -f $R/gnome.pid ]]; then
+  case $1 in
+    up|down|geom|patch|tweak|reset|reload) ;;
+    shot) exec scripts/gshot shot "$out/$2.png" ;;
+    *) exec scripts/gshot "$@" ;;
+  esac
+fi
+sock() { ls "$R"/sway-ipc.*.sock 2>/dev/null | head -1; }
+# wlr virtual-pointer uses the logical desktop as the absolute-motion denominator.
+# Ask Sway once per screen so fractional scales and custom modes match the app's geometry.
+pointer_size() {
+  SWAYSOCK=$(sock) swaymsg -rt get_outputs | python3 -I -c '
+import json, sys
+r = next(o["rect"] for o in json.load(sys.stdin) if o["active"])
+print(r["width"], r["height"])' >"$R/pointer-size"
+}
+case ${1:-} in
+  click|hover|scroll|swipe|notch|hscroll|drag)
+    [[ -s $R/pointer-size ]] || pointer_size
+    read -r width height <"$R/pointer-size" ;;
+esac
+case ${1:-} in
+  up)
+    # An agent's app always talks to its demo world (or a VALERIE_SERVER it names), never the
+    # user's real server: opening an agent there marks it seen, and keys could reach a real agent.
+    fresh=; [ "${2:-}" = --demo ] && { shift; fresh=1; }
+    if [[ -n $fresh || ( -n ${VALERIE_AGENT:-} && -z ${VALERIE_SERVER:-} ) ]]; then
+      # The demo reports its own address (its port is kept on the build host, where it runs; from the workstation
+      # scripts/demo goes there itself, and on the build host it runs here: the build host can't ssh to itself).
+      addr=$(env VALERIE_AGENT="${VALERIE_AGENT:-lead}" scripts/demo ensure \
+        | grep -o 'http://[0-9.]*:[0-9]*' | tail -1)
+      [ -n "$addr" ] || { echo "shot: the demo didn't start"; exit 1; }
+      export VALERIE_SERVER=${VALERIE_SHOT_SERVER:-$addr}  # scripts/smoke's slowed line to it
+    fi
+    bin=${VALERIE_SHOT_BIN:-$HOME/.local/share/valerie-new${VALERIE_AGENT:+/$VALERIE_AGENT}/valerie}
+    [ -n "${VALERIE_SHOT_BIN:-}" ] || scripts/run --install
+    "$0" down 2>/dev/null || true
+    mkdir -p "$R" && chmod 700 "$R"
+    rm -f "$R"/sway-ipc.*.sock  # a dead session's socket would be picked first
+    # --demo starts fresh, as smoke and the walk expect: no windows saved by an earlier session,
+    # its private tmux stopped (by pid). A plain `up` (the walk's restart) restores.
+    if [ -n "$fresh" ]; then
+      # Its socket by path (-S): without it tmux answers from $TMUX, the user's own server.
+      S=$R/tmux-$(id -u)/valerie-term; pid=
+      [ ! -S "$S" ] || pid=$(tmux -S "$S" display -p '#{pid}' 2>/dev/null || true)
+      [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+      rm -rf "$R/state" "$R/home"
+    fi
+    # The server this session's app talks to, for scripts/smoke.
+    printf '%s\n' "${VALERIE_SERVER:-}" > "$R/server"
+    if [[ ${SHOT_COMPOSITOR:-} == gnome ]]; then
+      scripts/gshot start
+      export DBUS_SESSION_BUS_ADDRESS=$(cat "$R/gnome/bus")
+    else
+    # VALERIE_SHOT_MODE: the physical screen and scale (the user's panel is 2560x1600@240Hz)
+    printf 'output HEADLESS-1 mode --custom %s \n' "${VALERIE_SHOT_MODE:-1400x900@60Hz scale 1}" > "$R/sway.conf"
+    printf 'default_border none\n' >> "$R/sway.conf"
+    # gles2 on the GPU: the patched gpui draws nothing under the pixman renderer.
+    WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128 \
+      WLR_LIBINPUT_NO_DEVICES=1 setsid sway -c "$R/sway.conf" > "$R/sway.log" 2>&1 < /dev/null &
+    echo $! > "$R/sway.pid"
+    for _ in $(seq 50); do [ -S "$R/wayland-1" ] && [ -n "$(sock)" ] && break; sleep 0.1; done
+    pointer_size
+    # The pointer is held open all session: the seat has it before the app's first frame.
+    rm -f "$R/vptr.sock"
+    setsid python3 -I scripts/vpointer.py "$R/vptr.sock" "$R/gen" > "$R/vptr.log" 2>&1 < /dev/null &
+    echo $! > "$R/ptr.pid"
+    for _ in $(seq 100); do [ -S "$R/vptr.sock" ] && break; sleep 0.05; done
+    [ -S "$R/vptr.sock" ] || { cat "$R/vptr.log" >&2; exit 1; }
+    # So is the keyboard: a per-call one (wtype) leaves the seat after each call and the window
+    # draws unfocused (hollow carets) in every shot.
+    rm -f "$R/vkbd.sock"
+    setsid python3 -I scripts/vkeyboard.py "$R/vkbd.sock" "$R/gen" > "$R/vkbd.log" 2>&1 < /dev/null &
+    echo $! > "$R/kbd.pid"
+    for _ in $(seq 100); do [ -S "$R/vkbd.sock" ] && break; sleep 0.05; done
+    [ -S "$R/vkbd.sock" ] || { cat "$R/vkbd.log" >&2; exit 1; }
+    fi
+    # The app under a private HOME: its new shells start there and type into a throwaway zsh,
+    # never one in the user's home; only what it reads comes linked (config, ssh keys, nvim's
+    # plugins, the nix profile).
+    H=$R/home; mkdir -p "$H/.local" "$H/.cache"
+    for f in .config .ssh .nix-profile; do [ -e "$HOME/$f" ] && ln -sfn "$HOME/$f" "$H/$f"; done
+    # Only nvim's plugins from ~/.local/share: never the user's shell history (atuin, zsh),
+    # which a test key could recall into a prompt.
+    mkdir -p "$H/.local/share"; N=$H/.local/share/nvim
+    [ ! -L "$N" ] || rm "$N"; mkdir -p "$N"
+    # its sessions, history and undo stay out: an nvim here must not write the user's
+    for f in site typst-preview; do [ -e "$HOME/.local/share/nvim/$f" ] && ln -sfn "$HOME/.local/share/nvim/$f" "$N/$f"; done
+    # config.toml as a copy taken now: the settings sheet writes it, never the user's own file.
+    if [ -z "${VALERIE_CONFIG:-}" ]; then
+      mkdir -p "$R/config"; export VALERIE_CONFIG=$R/config/config.toml
+      cp "$HOME/.config/valerie/config.toml" "$VALERIE_CONFIG" 2>/dev/null || : > "$VALERIE_CONFIG"
+    fi
+    if [[ -n ${VALERIE_AGENT:-} ]]; then
+      export VALERIE_LIVE_DIR=$R
+      rm -f "$R"/{request,frame.json,scale}
+    fi
+    HOME=$H setsid "$bin" ${2:+"$2"} > "$R/app.log" 2>&1 < /dev/null &
+    echo $! > "$R/app.pid"
+    if [[ -f $R/gnome.pid ]]; then
+      scripts/gshot focus
+    else
+    for _ in $(seq 100); do SWAYSOCK=$(sock) swaymsg -t get_tree | grep -q '"app_id": "valerie"' && break; sleep 0.1; done
+    fi
+    sleep 1.5 ;;  # the first stream events
+  # Through the session's held-open keyboard (scripts/vkeyboard.py), which keeps the keymap.
+  type) python3 -I scripts/vkeyboard.py send "$R/vkbd.sock" type "$2" ;;
+  key) python3 -I scripts/vkeyboard.py send "$R/vkbd.sock" key "" "$2" ;;
+  chord) python3 -I scripts/vkeyboard.py send "$R/vkbd.sock" key "$2" "$3" ;;
+  # A chord whose modifiers stay held SECONDS (Alt-Tab's overview; returns at once): shoot
+  # meanwhile; keys sent while it lasts carry its modifiers.
+  hold) python3 -I scripts/vkeyboard.py send "$R/vkbd.sock" hold "$2" "$3" "$4" ;;
+  press) python3 -I scripts/vkeyboard.py send "$R/vkbd.sock" press "$2" "$3" ;;
+  click|hover) ptr=${1/hover/move}; python3 -I scripts/vpointer.py send "$R/vptr.sock" "$ptr" "$2" "$3" "$width" "$height" ;;
+  scroll) python3 -I scripts/vpointer.py send "$R/vptr.sock" scroll "$2" "$3" "$width" "$height" "$4" ;;
+  swipe) python3 -I scripts/vpointer.py send "$R/vptr.sock" swipe "$2" "$3" "$width" "$height" "$4" "$5" "$6" ;;
+  notch) python3 -I scripts/vpointer.py send "$R/vptr.sock" notch "$2" "$3" "$width" "$height" "$4" "$5" ;;
+  hscroll) python3 -I scripts/vpointer.py send "$R/vptr.sock" hscroll "$2" "$3" "$width" "$height" "$4" ;;
+  drag) python3 -I scripts/vpointer.py send "$R/vptr.sock" drag "$2" "$3" "$4" "$5" "$width" "$height" ;;
+  reload)
+    : "${VALERIE_AGENT:?reload requires an agent demo}"
+    pid=$(cat "$R/app.pid")
+    installed=$HOME/.local/share/valerie-new/$VALERIE_AGENT/valerie
+    [[ /proc/$pid/exe -ef $installed ]] || { echo "reload needs a running agent install" >&2; exit 1; }
+    scripts/run --install
+    # The live updater saves the session, then execs into the installed inode in the same PID.
+    for _ in {1..200}; do
+      [[ /proc/$pid/exe -ef $installed ]] && break
+      sleep .025
+    done
+    [[ /proc/$pid/exe -ef $installed ]] || { echo "reload: installed build did not start" >&2; exit 1; }
+    # Wait for the new process to register its inotify watch before requesting a frame.
+    for _ in {1..100}; do
+      [[ -s $R/scale && $R/scale -nt $installed ]] && break
+      sleep .025
+    done
+    # An unchanged binary keeps its process and any preview values. Reload means source.
+    exec scripts/live reset "${@:2}" ;;
+  shot) sleep "${VALERIE_SETTLE:-0.4}"; grim "$out/$2.png"; echo "$out/$2.png" ;;
+  down) for f in app ptr kbd sway gnome; do { [ -f "$R/$f.pid" ] && scripts/kill-ours "$R/" "$(cat "$R/$f.pid")"; } || true; rm -f "$R/$f.pid"; done ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac
+log=~/.local/state/valerie-new/loops.tsv
+printf '%s\tshot %s\t%s\t0\n' "$(date -Is)" "$*" "$(awk "BEGIN{print $(date +%s.%N) - $start}")" >> "$log"
