@@ -163,16 +163,16 @@ fn the_strip_scrolls_just_enough_to_show_the_focus() {
     let placed = xs(&mut s);
     assert_eq!((placed[1].0, placed[1].1), (1, 0.0));
     assert_eq!(placed[2].1, half + GAP);
-    // the agent column, ⅔ since the first column opened beside it
+    // The agent and its first neighbour fit together.
     s.apply(FocusLeft);
-    assert_eq!(xs(&mut s)[0], (AGENT, 0.0, 2.0 / 3.0 * (VP + GAP) - GAP));
+    assert_eq!(xs(&mut s)[0], (AGENT, 0.0, half));
 }
 
 #[test]
 fn a_short_strip_never_scrolls() {
     let mut s = strip(1);
     s.apply(FocusLeft);
-    s.apply(WidthPreset);
+    s.apply(Narrower);
     s.focus(1);
     assert_eq!(xs(&mut s)[0].1, 0.0);
 }
@@ -182,7 +182,7 @@ fn a_column_opened_from_the_whole_window_agent_makes_room() {
     let third = 1.0 / 3.0;
     // (agent's share before, opened from the agent, agent's share after)
     for (before, from_agent, after) in [
-        (1.0, true, 2.0 / 3.0),
+        (1.0, true, 0.5),
         (0.5, true, 0.5),
         (1.0, false, 1.0),
         (third, true, third),
@@ -200,7 +200,7 @@ fn a_column_opened_from_the_whole_window_agent_makes_room() {
     s.apply(Maximise);
     s.open(0.5);
     assert!(!s.cols[0].max);
-    assert_eq!(xs(&mut s)[0].1, -(7.0 / 6.0 * (VP + GAP) - GAP - VP));
+    assert_eq!(xs(&mut s)[0].1, 0.0);
 }
 
 #[test]
@@ -246,4 +246,35 @@ fn a_second_column_beside_a_bare_window_s_lone_one_keeps_both_in_view() {
         assert!(p.x >= 0.0 && p.x + p.w <= VP + 0.5, "{p:?} in view");
     }
     assert_eq!(s.widths(), vec![(shell, 0.5, false), (next, 0.5, false)]);
+}
+
+#[test]
+fn new_and_restored_agent_browser_pairs_fit_with_either_focus() {
+    for restore in [false, true] {
+        let mut s = Strip::default();
+        let browser = s.open(0.5);
+        if restore {
+            s.set_widths(&[(2.0 / 3.0, false), (0.5, false)], 0);
+        }
+        for id in [AGENT, browser, AGENT] {
+            s.focus(id);
+            for (vp, gap) in [(VP, GAP), (3712.0, 20.0)] {
+                let placed = s.place(vp, gap);
+                assert_eq!(s.views.shown, 2);
+                assert_eq!(placed[0].x, 0.0);
+                assert_eq!(placed[0].w + gap, placed[1].x);
+                assert_eq!(placed[1].x + placed[1].w, vp);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_third_wide_neighbour_and_custom_saved_widths_still_fit() {
+    let mut s = Strip::default();
+    s.open(1.0 / 3.0);
+    assert!((s.widths()[0].1 - 2.0 / 3.0).abs() < 0.001);
+    s.set_widths(&[(0.6, false), (0.4, false)], 0);
+    assert_eq!(s.widths()[0].1, 0.6);
+    assert_eq!(s.widths()[1].1, 0.4);
 }

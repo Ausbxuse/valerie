@@ -472,7 +472,7 @@ desktop/src/shell/snapshot.rs      Horizontal switches from the GPU's last frame
 desktop/src/shell/stage.rs         The stage: where each column's sheet sits this frame (gliding while the strip moves), the sheet drawn with its header.
 desktop/src/shell/stray.rs         Keys while focus sits outside the shell's drawn tree (a handle on a view not drawn): gpui would hand them to no one, so the shell's chords run anyway and the focused column takes the keys back.
 desktop/src/shell/strip.rs         The strip of columns (niri's scrolling layout): their order, widths and focus, and the scroll that keeps the focused column in view.
-desktop/src/shell/strip_beside.rs  Columns brought beside the focused one (iter-864 `make_room_beside_agent`, the drawer's `SummonShell`): the whole-window agent column narrows to ⅔ so both stay in view.
+desktop/src/shell/strip_beside.rs  Columns brought beside the focused one (iter-864 `make_room_beside_agent`, the drawer's `SummonShell`): the agent makes room for the incoming column.
 desktop/src/shell/strip_place.rs   Where the strip's columns go: the free strip (each at its share, scrolled to show the focused one) or the window's views (a run of consecutive columns in its arrangement's slots).
 desktop/src/shell/strip_size.rs    The strip's shared widths (iter-864 `column.divider_left/right`, `column.balance`): `Ctrl-Alt-h` / `Ctrl-Alt-l` move the line beside the focused column a tenth, `Alt-m` gives every column an equal share.
 desktop/src/shell/strip_tests.rs   Tests of `strip`: focus, moves, widths, closing, `Alt-d`, and the scroll.

@@ -1,5 +1,5 @@
 //! Columns brought beside the focused one (iter-864 `make_room_beside_agent`, the drawer's
-//! `SummonShell`): the whole-window agent column narrows to ⅔ so both stay in view.
+//! `SummonShell`): the agent makes room for the incoming column.
 
 use super::{AGENT_BESIDE, ColId, Strip};
 
@@ -7,10 +7,9 @@ use super::{AGENT_BESIDE, ColId, Strip};
 const LONE_BESIDE: f32 = 0.5;
 
 impl Strip {
-    /// From the whole-window agent column, narrows it to ⅔ first; a bare window's lone column
-    /// the window wide goes to half, so the new one beside it is in view too (it scrolled half
-    /// off the stage and faded out).
-    pub(super) fn make_room(&mut self) {
+    /// Fit the neighbour beside a full-width agent while respecting its minimum.
+    /// Existing user-selected widths stay in place.
+    pub(super) fn make_room(&mut self, share: f32) {
         if let [lone] = &mut self.cols[..]
             && !self.agent
             && (lone.max || lone.share > 0.999)
@@ -24,7 +23,7 @@ impl Strip {
         let agent = &mut self.cols[0];
         if agent.max || agent.share > 0.999 {
             agent.max = false;
-            agent.share = AGENT_BESIDE;
+            agent.share = (1.0 - share).clamp(super::AGENT_MIN, AGENT_BESIDE);
             self.view = 0.0;
         }
     }
@@ -39,7 +38,7 @@ impl Strip {
         let Some(at) = self.cols.iter().position(|c| c.id == id) else {
             return;
         };
-        self.make_room();
+        self.make_room(self.cols[at].share);
         let col = self.cols.remove(at);
         let f = self.cols.iter().position(|c| c.id == from).unwrap_or(0);
         self.cols.insert(f + 1, col);
@@ -87,6 +86,6 @@ mod tests {
         s.apply(super::super::Action::Maximise);
         s.bring_beside(a);
         let agent = s.widths()[0];
-        assert!(!agent.2 && (agent.1 - 2.0 / 3.0).abs() < 1e-3, "{agent:?}");
+        assert_eq!((agent.1, agent.2), (0.5, false));
     }
 }

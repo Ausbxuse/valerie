@@ -12,7 +12,7 @@ pub const AGENT: ColId = 0;
 /// `Alt-0` cycles these shares of the window; the agent column its own.
 const PRESETS: [f32; 3] = [1.0 / 3.0, 0.5, 2.0 / 3.0];
 const AGENT_PRESETS: [f32; 3] = [1.0, 2.0 / 3.0, 0.5];
-/// The whole-window agent column's share once a column opens beside it.
+/// Largest automatic share for the agent when a column opens beside it.
 const AGENT_BESIDE: f32 = 2.0 / 3.0;
 /// `Alt-=` / `Alt--` step, and the narrowest shares.
 const STEP: f32 = 0.1;
@@ -94,14 +94,15 @@ impl Strip {
     }
 
     /// A new column right of the focused one, focused; its id. Opened from the whole-window
-    /// agent column, the agent's narrows to ⅔ first, so both stay in view.
+    /// agent column, the agent makes room for the requested width.
     pub fn open(&mut self, share: f32) -> ColId {
-        self.make_room();
+        let share = share.clamp(MIN, 1.0);
+        self.make_room(share);
         let id = self.next;
         self.next += 1;
         let col = Col {
             id,
-            share: share.clamp(MIN, 1.0),
+            share,
             max: false,
         };
         let at = if self.cols.is_empty() {
@@ -129,6 +130,17 @@ impl Strip {
         for (col, (share, max)) in self.cols.iter_mut().zip(widths) {
             col.share = share.clamp(MIN, 1.0);
             col.max = *max;
+        }
+        // Older sessions saved the automatic ⅔ + ½ split. Neither side could
+        // show its neighbour, since the renderer hides partially visible sheets.
+        if self.agent
+            && let [agent, other] = &mut self.cols[..]
+            && !agent.max
+            && !other.max
+            && agent.share == AGENT_BESIDE
+            && other.share == 0.5
+        {
+            agent.share = 1.0 - other.share;
         }
         self.set_focus(focus.min(self.cols.len().saturating_sub(1)));
     }
