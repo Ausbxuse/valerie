@@ -110,8 +110,10 @@ impl Both {
         match line {
             From::Hub(Line::Event(event)) => self.hub_event(*event),
             From::Here(Line::Event(event)) => self.here_event(*event),
-            From::Here(Line::Up(up)) if up != self.here.up => {
-                self.here.up = up;
+            // A connected socket doesn't tell us which agents survived a restart.
+            // Only here_event can publish the first list (including an empty one).
+            From::Here(Line::Up(false)) if self.here.up => {
+                self.here.up = false;
                 self.here.agents.clear();
                 self.frame()
             }

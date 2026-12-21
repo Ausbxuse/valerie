@@ -65,14 +65,6 @@ impl AgentsView {
             .child(column(note))
     }
 
-    /// The open agent isn't listed: shown as ended, as the session saved it (a restored window).
-    pub fn show_ended(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        if self.state.open == Some(agent.id()) && self.state.agent().is_none() {
-            self.state.ended = Some(agent);
-            cx.notify();
-        }
-    }
-
     /// `R` or a click on the note: resumes the ended agent and opens it once listed.
     pub(super) fn resume_ended(&mut self, cx: &mut Context<Self>) {
         let Some(agent) = self.state.ended.clone() else {

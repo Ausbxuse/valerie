@@ -256,23 +256,21 @@ impl Shell {
         self.saver.drafted = open;
     }
 
-    /// Opens a window's agent; one not listed (gone since it was saved) shows as ended.
+    /// Use the saved identity for the preview while the server checks the agent.
     pub(super) fn follow_window(&mut self, id: AgentId, cx: &mut Context<Self>) {
-        let was = self.saver.known.get(&id).cloned();
-        self.agents.update(cx, |v, cx| {
-            v.follow(id.clone(), cx);
-            if let Some((name, cwd)) = was {
-                let status = valerie_proto::Status::Idle;
-                let agent = valerie_proto::Agent {
-                    host: id.host.clone(),
-                    pid: id.pid,
-                    name,
-                    cwd,
-                    status,
-                    last: Vec::new(),
-                };
-                v.show_ended(agent, cx);
-            }
-        });
+        let saved = self
+            .saver
+            .known
+            .get(&id)
+            .map(|(name, cwd)| valerie_proto::Agent {
+                host: id.host.clone(),
+                pid: id.pid,
+                name: name.clone(),
+                cwd: cwd.clone(),
+                status: valerie_proto::Status::Idle,
+                last: Vec::new(),
+            });
+        self.agents
+            .update(cx, |v, cx| v.follow_saved(id, saved, cx));
     }
 }

@@ -126,10 +126,16 @@ impl AgentsView {
     pub(super) fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
         let agents = matches!(event, Event::Agents(_));
         // On startup the restored window can open before the list tells us its project.
-        let unlisted = agents && self.state.awaiting && self.state.agent().is_none();
+        let unlisted = agents && self.state.awaiting && self.state.preview_agent().is_none();
         let working = matches!(event, Event::Working(_) | Event::Ask(_));
         let save = matches!(event, Event::Reset(_) | Event::Working(None));
+        let held = self.state.held.len();
         self.state.apply(event);
+        // A late receipt drops the corresponding retry draft, even for identical captions.
+        if self.state.held.len() < held {
+            self.outbox
+                .drain(..(held - self.state.held.len()).min(self.outbox.len()));
+        }
         if save {
             super::left::save(&self.state);
         }
@@ -189,21 +195,28 @@ impl AgentsView {
 
     /// Opens the agent's conversation (a rail tile, `Alt-j`).
     pub fn follow(&mut self, id: AgentId, cx: &mut Context<Self>) {
+        self.follow_saved(id, None, cx);
+    }
+
+    /// A saved window already knows the identity needed for the disk preview.
+    pub fn follow_saved(&mut self, id: AgentId, saved: Option<Agent>, cx: &mut Context<Self>) {
         self.focus_pane = true;
         self.keep_place(&id);
         if self.state.open.as_ref() != Some(&id) {
             super::left::save(&self.state);
         }
         if let Do::Follow(id) = self.state.select(id) {
+            if let Some(agent) = saved {
+                self.state.restore(agent);
+            }
             self.recall(&id, cx);
             self.left_agent();
             self.outputs.clear();
             self.jump_bottom();
-            self.following = Some(client::stream(
-                id.route(&routes::stream(id.pid)),
-                cx,
-                Self::apply,
-            ));
+            self.following =
+                self.state.open.as_ref().map(|open| {
+                    client::stream(open.route(&routes::stream(open.pid)), cx, Self::apply)
+                });
             self.target(cx);
             self.sync_tray(cx);
             self.refresh();
@@ -216,15 +229,22 @@ impl AgentsView {
         if self.state.seen.contains_key(id) {
             return;
         }
-        let Some(path) = self.state.agent().map(super::left::file) else {
+        let Some(path) = self.state.preview_agent().map(super::left::file) else {
             return;
         };
         let id = id.clone();
-        let load = cx.background_spawn(async move { super::left::load(&path) });
+        let load = cx.background_spawn(async move { (super::left::load(&path), path) });
         cx.spawn(async move |this, cx| {
-            let Some(messages) = load.await else { return };
+            let (Some(messages), path) = load.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                if this.state.recall(&id, messages) {
+                if this
+                    .state
+                    .preview_agent()
+                    .is_some_and(|a| super::left::file(a) == path)
+                    && this.state.recall(&id, messages)
+                {
                     this.sync_tray(cx);
                     this.refresh();
                     cx.notify();
@@ -250,7 +270,7 @@ impl AgentsView {
 
     /// Tells the composer whom it writes to.
     fn target(&mut self, cx: &mut Context<Self>) {
-        let name = self.state.agent().map(|a| a.name.clone());
+        let name = self.state.preview_agent().map(|a| a.name.clone());
         let cwd = self.state.agent().map(|a| a.cwd.clone());
         let open = self.state.open.clone();
         let others: Vec<_> = self

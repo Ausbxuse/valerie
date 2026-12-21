@@ -14,7 +14,7 @@ impl Shell {
             return None;
         }
         let state = self.agents.read(cx).state();
-        state.agent().or(state.ended.as_ref())
+        state.preview_agent().or(state.ended.as_ref())
     }
 
     /// The focused terminal's current folder, asked of its tmux now.

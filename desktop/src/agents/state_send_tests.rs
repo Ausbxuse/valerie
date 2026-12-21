@@ -109,3 +109,57 @@ fn the_same_words_again_show_at_once_beside_their_queued_twin() {
     let keys: Vec<String> = s.unsent().into_iter().map(|(k, ..)| k).collect();
     assert_eq!(keys, ["q:0", "q:1"], "listed: the queue's own bubbles");
 }
+
+#[test]
+fn a_wrapped_queue_receipt_before_or_after_timeout_prevents_retry() {
+    for early in [true, false] {
+        let mut s = opened();
+        s.apply(Event::Working(Some(Default::default())));
+        let text = "corner cutting, and turn";
+        let receipt = || Event::Queued(vec!["corner cutting,\nand turn".into()]);
+        assert_eq!(s.submit(text.into()), Do::Send(id(1), text.into()));
+        if early {
+            s.apply(receipt());
+        }
+        let next = s.sent(Err("504".into()));
+        assert_eq!(next, if early { Do::Nothing } else { Do::Hold });
+        s.apply(receipt());
+        assert_eq!(s.unsent().len(), 1);
+        s.apply(Event::Queued(vec![]));
+        s.apply(Event::Working(None));
+        assert_eq!(s.retry(), Do::Nothing);
+        assert!(s.unsent().is_empty());
+    }
+}
+
+#[test]
+fn a_late_echo_retires_only_the_attempted_send() {
+    use valerie_proto::{Message, Role};
+    let mut s = opened();
+    s.apply(Event::Working(Some(Default::default())));
+    s.submit("again".into());
+    assert_eq!(s.submit("again".into()), Do::Hold);
+    assert_eq!(s.sent(Err("504".into())), Do::Hold);
+    s.apply(Event::Message(Message {
+        role: Role::User,
+        text: "again".into(),
+        ..Message::default()
+    }));
+    assert_eq!(s.held, ["again"]);
+    s.apply(Event::Working(None));
+    assert_eq!(s.retry(), Do::Send(id(1), "again".into()));
+}
+
+#[test]
+fn an_old_queue_entry_cannot_cancel_a_repeat_but_a_new_one_can() {
+    let mut s = opened();
+    s.apply(Event::Working(Some(Default::default())));
+    s.apply(Event::Queued(vec!["again".into()]));
+    s.submit("again".into());
+    assert_eq!(s.sent(Err("timeout".into())), Do::Hold);
+    s.apply(Event::Queued(vec!["again".into()]));
+    assert_eq!(s.held, ["again"]);
+    s.apply(Event::Queued(vec!["again".into(), "again".into()]));
+    assert!(s.held.is_empty());
+    assert_eq!(s.unsent().len(), 2);
+}

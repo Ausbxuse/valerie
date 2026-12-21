@@ -12,6 +12,13 @@ use crate::agents::view::AgentsView;
 impl Column for AgentsView {
     fn header(&self, _: &App) -> Header {
         let Some(agent) = self.state().agent() else {
+            if let Some(saved) = self.state().preview_agent() {
+                return Header {
+                    mode: self.mode(),
+                    place: place(saved),
+                    ..Header::default()
+                };
+            }
             return self
                 .state()
                 .ended

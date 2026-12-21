@@ -55,7 +55,7 @@ impl AgentsView {
                 .background_spawn(async move { remote::send(&id, &typed, &pictures) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let failed = outcome.is_err();
+                let failed = outcome.is_err() && !this.state.confirmed;
                 match this.state.sent(outcome) {
                     Do::Send(id, text) => {
                         let (images, kept) = this.take_held(&text);

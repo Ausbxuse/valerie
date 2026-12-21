@@ -68,7 +68,8 @@ fn this_machine_joins_the_hubs_hosts() {
 #[test]
 fn a_hub_without_workers_is_named_by_its_agents() {
     let mut both = Both::new("desk".into());
-    both.take(From::Here(Line::Up(true)));
+    assert!(both.take(From::Here(Line::Up(true))).is_empty());
+    both.take(From::Here(ev(Event::Agents(vec![]))));
     let got = both.take(From::Hub(ev(Event::Agents(vec![agent("hub1", 1)]))));
     assert_eq!(shown(&got).0, s(&[("hub1", true), ("desk", true)]));
 }

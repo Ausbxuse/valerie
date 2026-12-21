@@ -138,6 +138,7 @@ desktop/src/agents/shimmer.rs      The live line's shimmer, as iter-864: the wor
 desktop/src/agents/skills.rs       Claude Code's skills and custom commands, read where its own `/` menu finds them: the user's and the project's `.claude/skills/*/SKILL.md` and `commands/*.md`, and plugins' skills.
 desktop/src/agents/state.rs        What the agents feature knows: the agent list, which agent is open, its conversation, and the message on its way.
 desktop/src/agents/state_ask.rs    The open agent's question: the marked choice moving, an answer chosen, the question gone once answered (state.rs).
+desktop/src/agents/state_restore.rs A saved agent's identity can supply a preview before its host reports who is running.
 desktop/src/agents/state_send.rs   The agents state's sending: the composer's words to the open agent, one message on its way at a time, the rest held and sent in turn once it lands or the agent's turn ends; each one's bubble kept from Enter until the transcript echoes it (or the queue lists it).
 desktop/src/agents/state_send_tests.rs Tests of `state`'s sending: one send at a time, the rest held, a refused one retried, words refused while it asks.
 desktop/src/agents/state_tests.rs  Tests of `state`: opening, results, questions, subagents, what a left agent keeps.

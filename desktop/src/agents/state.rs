@@ -27,10 +27,17 @@ pub struct Agents {
     pub queued: Vec<String>,
     /// Prompts typed while another was on its way, sent in turn once it lands.
     pub held: Vec<String>,
+    /// Only the first held entry may already have reached the agent despite a timeout.
+    pub(super) retry_receipt: Option<Pending>,
+    /// A queue entry can disappear again before the POST returns.
+    pub(super) confirmed: bool,
     /// The turn in progress.
     pub working: Option<Working>,
     /// The open agent, gone from the list: its conversation stays, shown as ended.
     pub ended: Option<Agent>,
+    /// Saved identity until this host has supplied its first list.
+    pub(super) restoring: Option<Agent>,
+    pub(super) listed: bool,
     /// What is shown is from memory (`seen`), or nothing: the server's answer, a `Reset`, is
     /// still to come and replaces all of it.
     pub awaiting: bool,
@@ -98,18 +105,7 @@ impl Agents {
 
     fn take(&mut self, event: Event) {
         match event {
-            Event::Agents(list) => {
-                let gone = self.agent().cloned().or_else(|| self.ended.clone());
-                self.list = list;
-                if self.agent().is_some() {
-                    self.ended = None;
-                }
-                if (self.open.as_ref()).is_some_and(|id| !self.list.iter().any(|a| a.id() == *id)) {
-                    let messages = std::mem::take(&mut self.messages);
-                    self.close();
-                    (self.ended, self.messages) = (gone, messages);
-                }
-            }
+            Event::Agents(list) => self.update_list(list),
             Event::Reset(messages) => {
                 self.messages = messages;
                 if std::mem::take(&mut self.awaiting) {
@@ -275,11 +271,17 @@ impl Agents {
         self.typing = None;
         self.queued.clear();
         self.held.clear();
+        self.retry_receipt = None;
+        self.confirmed = false;
         self.working = None;
         self.ended = None;
+        self.restoring = None;
         self.awaiting = false;
     }
 }
+
+#[path = "state_restore.rs"]
+mod restore;
 
 #[path = "state_send.rs"]
 mod send;

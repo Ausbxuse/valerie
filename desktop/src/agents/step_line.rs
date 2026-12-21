@@ -96,7 +96,7 @@ pub fn step_line(step: &Step, is_open: bool, cx: &Ctx) -> AnyElement {
         // a running command says so in its own box (the user: no extra spinner for it)
         .when(
             cx.busy && step.state == ToolState::Running && step.kind != ToolKind::Execute,
-            |d| d.child(loader(theme)),
+            |d| d.child(loader(theme, CHEVRON())),
         )
         .on_hover(move |on, window, cx| hover(&h, *on, window, cx));
     if !expandable {
@@ -196,12 +196,12 @@ pub const TURN: Duration = Duration::from_secs(1);
 /// (`motion::mark_clock`) as a view of its own (`mover::mover`: a tick draws only the loader):
 /// its angle from the time, so every loader on screen turns alike, with no 36-degree jumps.
 /// Nothing ticks once no step runs.
-pub fn loader(theme: &Theme) -> AnyElement {
+pub fn loader(theme: &Theme, side: f32) -> AnyElement {
     let accent = theme.accent;
     let draw = move || {
         let t = crate::motion::phase(std::time::Instant::now(), TURN);
         let arc = icon("loader")
-            .size(px(CHEVRON()))
+            .size(px(side))
             .text_color(accent)
             .with_transformation(Transformation::rotate(percentage(t)));
         div()

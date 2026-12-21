@@ -35,6 +35,17 @@ impl Render for AgentsView {
             .on_key_down(cx.listener(Self::on_key))
             .child(self.thread_pane(thread, cx))
             .on_children_prepainted(self.rail_measure(cx))
+            .when(self.state.awaiting && self.rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::agents::step_line::loader(&theme, size::STEP_H())),
+                )
+            })
             .children(self.rail_el(&theme, cx))
             .child(composer)
             .children(down)

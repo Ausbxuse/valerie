@@ -15,7 +15,11 @@ const STARTING: Duration = Duration::from_secs(10);
 impl Agents {
     /// The composer's text, to send to the open agent; one message is on its way at a time.
     pub fn submit(&mut self, text: String) -> Do {
-        let busy = self.pending.as_ref().is_some_and(|p| p.failed.is_none());
+        if self.restoring.is_some() {
+            return Do::Refuse("waiting for the agent list");
+        }
+        let busy = self.retry_receipt.is_some()
+            || self.pending.as_ref().is_some_and(|p| p.failed.is_none());
         let typing = self.typing.clone().filter(|_| self.ask.is_some());
         if let (Some(id), Some(key)) = (self.open.clone(), typing) {
             return Do::Write(id, key, text);
@@ -33,6 +37,7 @@ impl Agents {
                 if idle {
                     self.starting = Some((SystemTime::now(), self.messages.len()));
                 }
+                self.confirmed = false;
                 self.pending = Some(Pending {
                     text: text.clone(),
                     failed: None,
@@ -50,16 +55,18 @@ impl Agents {
     /// it), one refused while the agent works is held (`Hold`) and sent when its turn ends
     /// (`retry`), as iter-864's receipt; a landed one sends the next held prompt.
     pub fn sent(&mut self, outcome: Result<(), String>) -> Do {
-        let (echoed, listed) = (self.echoed().1, self.listed());
-        match outcome {
+        // The stream can win the race with a failed HTTP response.
+        let confirmed = std::mem::take(&mut self.confirmed);
+        match if confirmed { Ok(()) } else { outcome } {
             Ok(()) => {
                 // its bubble stays until the transcript echoes it (or the queue lists it)
-                let landed = self.pending.take().filter(|_| !echoed && !listed);
+                let landed = self.pending.take().filter(|_| !confirmed);
                 self.landed.extend(landed);
             }
             Err(_) if self.busy() && self.pending.is_some() => {
-                let text = self.pending.take().map(|p| p.text).unwrap_or_default();
-                self.held.insert(0, text);
+                let pending = self.pending.take().expect("checked above");
+                self.held.insert(0, pending.text.clone());
+                self.retry_receipt = Some(pending);
                 self.starting = None;
                 return Do::Hold;
             }
@@ -86,6 +93,7 @@ impl Agents {
         let free = !self.busy() && self.pending.is_none() && self.ask.is_none();
         match free && !self.held.is_empty() {
             true => {
+                self.retry_receipt = None;
                 let next = self.held.remove(0);
                 self.submit(next)
             }
@@ -142,15 +150,24 @@ impl Agents {
     /// After each event: the echoed or queued bubbles go; a turn that started (an answer, its
     /// status, a question) ends `starting`.
     pub(super) fn settle(&mut self) {
-        let (landed, _) = self.echoed();
+        let (landed, echoed) = self.echoed();
+        self.confirmed |= echoed
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.listed(&self.queued));
         self.landed.drain(..landed);
-        let queued = &self.queued;
-        let listed = |p: &Pending| {
-            queued[p.queue.min(queued.len())..]
-                .iter()
-                .any(|q| same(q, &p.text))
-        };
-        self.landed.retain(|p| !listed(p));
+        if self.retry_receipt.as_ref().is_some_and(|p| {
+            p.listed(&self.queued)
+                || self
+                    .user_messages()
+                    .skip(p.users)
+                    .any(|m| same(&m.text, &p.text))
+        }) {
+            self.retry_receipt = None;
+            self.held.remove(0);
+        }
+        self.landed.retain(|p| !p.listed(&self.queued));
         let answered = |(_, at): &(SystemTime, usize)| {
             let after = self.messages.get(*at..).unwrap_or_default();
             after.iter().any(|m| m.role != Role::User)
@@ -163,8 +180,7 @@ impl Agents {
     /// The unechoed bubbles: those starting a turn (`idle`: sent while idle and not failed), or
     /// the others.
     fn shown(&self, idle: bool) -> impl Iterator<Item = &Pending> {
-        let (_, echoed) = self.echoed();
-        let pending = self.pending.as_ref().filter(|_| !echoed && !self.listed());
+        let pending = self.pending.as_ref().filter(|_| !self.confirmed);
         let all = self.landed.iter().chain(pending);
         all.filter(move |p| idle == (p.idle && p.failed.is_none()))
     }
@@ -188,22 +204,32 @@ impl Agents {
         (count, echoed)
     }
 
-    /// The message on its way, already listed last in its queue (an entry added since).
-    fn listed(&self) -> bool {
-        let pending = self.pending.as_ref().filter(|p| p.failed.is_none());
-        let last = |p: &Pending| self.queued.last().filter(|_| self.queued.len() > p.queue);
-        pending.is_some_and(|p| last(p).is_some_and(|q| same(q, &p.text)))
+    fn user_messages(&self) -> impl Iterator<Item = &valerie_proto::Message> {
+        self.messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.from.is_empty())
     }
 
-    /// The user's own messages the transcript holds (another session's prompts aside).
     fn users(&self) -> usize {
-        let own = |m: &&valerie_proto::Message| m.role == Role::User && m.from.is_empty();
-        self.messages.iter().filter(own).count()
+        self.user_messages().count()
+    }
+}
+
+impl Pending {
+    /// Only entries added after this send can acknowledge it.
+    fn listed(&self, queue: &[String]) -> bool {
+        self.failed.is_none() && queue.iter().skip(self.queue).any(|q| same(q, &self.text))
     }
 }
 
 fn same(a: &str, b: &str) -> bool {
+    // The server appends upload paths after the desktop has recorded the typed caption.
     a.split_whitespace().eq(b.split_whitespace())
+        || (a.contains(valerie_proto::images::IMAGE_HEADER)
+            && valerie_proto::images::attached_images(a)
+                .0
+                .split_whitespace()
+                .eq(b.split_whitespace()))
 }
 
 #[cfg(test)]
