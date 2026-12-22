@@ -2,12 +2,28 @@
 //! turns appended bytes into the same entries Claude Code's transcript gives, and keeps the
 //! turn in progress (busy since when, tokens spent).
 
+use std::borrow::Cow;
+use std::io::BufRead;
+use std::path::Path;
+
+use serde::Deserialize;
 use serde_json::Value;
 use valerie_proto::{Message, Role, Tool, ToolKind, ToolState, Turn};
 
 use super::items;
+use crate::agents::follow::open_at;
 use crate::agents::plan;
-use crate::agents::transcript::{complete_lines, Entry};
+use crate::agents::transcript::Entry;
+
+/// The most room kept for an unfinished line once it is read.
+const LINE: usize = 1 << 20;
+
+/// A line's type alone: the rest is skipped, not built.
+#[derive(Deserialize)]
+struct Kind<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Cow<'a, str>,
+}
 
 #[derive(Default)]
 pub struct Rollout {
@@ -25,13 +41,39 @@ pub struct Rollout {
 }
 
 impl Rollout {
+    /// What was written to `path` since it was last read, a line at a time.
+    pub fn read_on(&mut self, path: &Path, each: impl FnMut(Entry)) {
+        if let Some(file) = open_at(path, self.offset) {
+            self.read(file, each);
+        }
+    }
+
+    fn read(&mut self, mut from: impl BufRead, mut each: impl FnMut(Entry)) {
+        loop {
+            let had = self.partial.len();
+            // A failed read keeps what it got, so that is what counts.
+            let _ = from.read_until(b'\n', &mut self.partial);
+            self.offset += (self.partial.len() - had) as u64;
+            if !self.partial.ends_with(b"\n") {
+                break; // the end, or a line still being written
+            }
+            if let Some(line) = parsed(&self.partial) {
+                self.entries(&line).into_iter().for_each(&mut each);
+            }
+            self.partial.clear();
+            self.partial.shrink_to(LINE);
+        }
+    }
+
+    #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Entry> {
-        self.offset += bytes.len() as u64;
-        let lines = complete_lines(&mut self.partial, bytes);
-        lines.iter().flat_map(|l| self.entries(l)).collect()
+        let mut out = Vec::new();
+        self.read(bytes, |e| out.push(e));
+        out
     }
 
     /// A whole rollout read from its start.
+    #[cfg(test)]
     pub fn whole(bytes: &[u8]) -> (Rollout, Vec<Entry>) {
         let mut rollout = Rollout::default();
         let entries = rollout.feed(bytes);
@@ -119,6 +161,15 @@ impl Rollout {
         self.tokens += last;
         self.started_ms.is_some().then_some(self.tokens)
     }
+}
+
+/// The line, when it is of a type `entries` reads. Codex writes its whole history again at each
+/// compaction, tens of MB in one line: those are never built.
+fn parsed(line: &[u8]) -> Option<Value> {
+    let Kind { kind } = serde_json::from_slice(line).ok()?;
+    matches!(&*kind, "event_msg" | "turn_context" | "response_item")
+        .then(|| serde_json::from_slice(line).ok())
+        .flatten()
 }
 
 /// An `update_plan` call: the plan it sets, as a finished step.

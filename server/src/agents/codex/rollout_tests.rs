@@ -79,3 +79,18 @@ fn an_unfinished_line_waits() {
     assert_eq!(rollout.feed(tail.as_bytes()).len(), 1);
     assert_eq!(rollout.offset, END.len() as u64);
 }
+
+#[test]
+fn a_compaction_is_skipped_and_leaves_no_room_behind() {
+    let long = "x".repeat(4 * LINE);
+    let compacted =
+        format!(r#"{{"timestamp":"t","type":"compacted","payload":{{"message":"{long}"}}}}"#);
+    let mut rollout = Rollout::default();
+    assert!(rollout.feed(&compacted.as_bytes()[..3 * LINE]).is_empty());
+    assert!(rollout.feed(&compacted.as_bytes()[3 * LINE..]).is_empty());
+    let entries = rollout.feed(format!("\n{TURN}").as_bytes());
+    assert_eq!(said(&entries), said(&Rollout::whole(TURN.as_bytes()).1));
+    assert_eq!(rollout.offset as usize, compacted.len() + 1 + TURN.len());
+    assert!(rollout.partial.capacity() <= LINE);
+    assert!(parsed(compacted.as_bytes()).is_none());
+}

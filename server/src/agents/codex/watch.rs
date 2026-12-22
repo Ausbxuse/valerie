@@ -16,7 +16,6 @@ use valerie_proto::Message;
 use super::find::{self, Head};
 use super::rollout::Rollout;
 use super::scan;
-use crate::agents::follow::read_from;
 use crate::agents::list::{any_exit, Session, Sessions};
 use crate::agents::transcript::Entry;
 use crate::agents::{glance, tmux};
@@ -195,15 +194,15 @@ impl Live {
         if len == self.reader.offset {
             return;
         }
-        let bytes = read_from(&path, self.reader.offset);
-        for entry in self.reader.feed(&bytes) {
+        let recent = &mut self.recent;
+        self.reader.read_on(&path, |entry| {
             if let Entry::Said(message) = entry {
-                self.recent.push_back(message);
-                if self.recent.len() > RECENT {
-                    self.recent.pop_front();
+                recent.push_back(message);
+                if recent.len() > RECENT {
+                    recent.pop_front();
                 }
             }
-        }
+        });
         self.waiting = false;
     }
 

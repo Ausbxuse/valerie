@@ -255,6 +255,14 @@ pub fn read_from(path: &Path, offset: u64) -> Vec<u8> {
     bytes
 }
 
+/// The file from `offset` on, read as it is asked for: a long session's log is gigabytes.
+pub fn open_at(path: &Path, offset: u64) -> Option<std::io::BufReader<std::fs::File>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    Some(std::io::BufReader::with_capacity(1 << 16, file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

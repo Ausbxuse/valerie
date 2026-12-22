@@ -157,12 +157,13 @@ impl Tail {
 
 /// The JSON lines completed by `bytes`, appended to what `partial` held back; an unfinished
 /// last line stays in `partial`.
-pub fn complete_lines(partial: &mut Vec<u8>, bytes: &[u8]) -> Vec<Value> {
+fn complete_lines(partial: &mut Vec<u8>, bytes: &[u8]) -> Vec<Value> {
     partial.extend_from_slice(bytes);
     let Some(end) = partial.iter().rposition(|&b| b == b'\n') else {
         return Vec::new();
     };
-    let complete: Vec<u8> = partial.drain(..=end).collect();
+    let rest = partial.split_off(end + 1);
+    let complete = std::mem::replace(partial, rest);
     complete
         .split(|&b| b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())

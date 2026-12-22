@@ -1,6 +1,7 @@
 //! One transcript as the index holds it: its row so far and its messages' words, read on from
 //! where it was last read when it grows, again from the start when it was rewritten shorter.
 
+use std::io::BufRead;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -9,7 +10,7 @@ use valerie_proto::past::Past;
 
 use super::head::Head;
 use super::hit::{self, Said};
-use crate::agents::follow::read_from;
+use crate::agents::follow::open_at;
 
 #[derive(Default)]
 pub struct Transcript {
@@ -38,14 +39,20 @@ impl Transcript {
         if meta.len() == self.offset {
             return true;
         }
-        let bytes = read_from(path, self.offset);
-        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        for line in bytes[..end].split(|b| *b == b'\n') {
-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+        let Some(mut file) = open_at(path, self.offset) else {
+            return true;
+        };
+        let mut line = Vec::new();
+        while let Ok(n @ 1..) = file.read_until(b'\n', &mut line) {
+            if !line.ends_with(b"\n") {
+                break; // still being written: read again when it is whole
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
                 self.see(&v);
             }
+            self.offset += n as u64;
+            line.clear();
         }
-        self.offset += end as u64;
         true
     }
 

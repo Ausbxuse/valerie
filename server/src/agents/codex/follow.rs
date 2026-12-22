@@ -12,7 +12,7 @@ use valerie_proto::{Ask, Event, Status, Working};
 
 use super::rollout::Rollout;
 use super::screen;
-use crate::agents::follow::{read_from, Update};
+use crate::agents::follow::Update;
 use crate::agents::list::Session;
 use crate::agents::tmux;
 use crate::agents::transcript::conversation;
@@ -72,14 +72,17 @@ impl Follower {
             .map_or(0, |m| m.len());
         let mut out = Vec::new();
         if self.path.as_ref() != Some(&path) || len < self.reader.offset {
-            let bytes = path.as_deref().map(|p| read_from(p, 0)).unwrap_or_default();
-            let (reader, entries) = Rollout::whole(&bytes);
-            self.reader = reader;
+            self.reader = Rollout::default();
+            let mut entries = Vec::new();
+            if let Some(p) = path.as_deref() {
+                self.reader.read_on(p, |e| entries.push(e));
+            }
             self.path = Some(path);
             (self.working, self.ask, self.queued) = (None, None, Vec::new());
             out.push(Update::Reset(conversation(entries)));
         } else if let Some(p) = path.as_deref().filter(|_| len > self.reader.offset) {
-            let entries = self.reader.feed(&read_from(p, self.reader.offset));
+            let mut entries = Vec::new();
+            self.reader.read_on(p, |e| entries.push(e));
             if !entries.is_empty() {
                 out.push(Update::Entries(entries));
             }
