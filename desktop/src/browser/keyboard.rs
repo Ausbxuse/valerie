@@ -34,10 +34,9 @@ impl BrowserView {
             }
             return;
         }
-        if !self.chord(ks, cx) {
-            self.page_key(ks, cx);
+        if self.chord(ks, cx) || self.page_key(ks, cx) {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn field_key(&mut self, ks: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
@@ -93,7 +92,10 @@ impl BrowserView {
         true
     }
 
-    fn page_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+    /// True when the key changed something the column itself draws. For one that only the page
+    /// acts on, a frame here would show nothing new, and the page's own, a few ms behind, would
+    /// wait until that one had reached the screen.
+    fn page_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let typed = ks
             .key_char
             .as_deref()
@@ -107,7 +109,7 @@ impl BrowserView {
                 }
                 _ => {}
             }
-            return;
+            return true;
         }
         if self.tab.editable {
             self.send_key(ks);
@@ -115,11 +117,17 @@ impl BrowserView {
                 // vimium: Esc leaves the text input, so the keys are ours again at once
                 self.js(scripts::BLUR_JS.into());
                 self.tab.editable = false;
+                return true;
             }
-            return;
+            return false;
         }
         let v = self.vim.feed(typed, ks.modifiers.control);
+        let page_only = matches!(
+            v,
+            Vim::Pass | Vim::Lines(_) | Vim::Columns(_) | Vim::Half(_) | Vim::Top | Vim::Bottom
+        );
         self.vim_key(v, ks, cx);
+        !page_only
     }
 
     fn vim_key(&mut self, v: Vim, ks: &Keystroke, cx: &mut Context<Self>) {

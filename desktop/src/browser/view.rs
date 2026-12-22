@@ -51,6 +51,8 @@ pub struct BrowserView {
     pub(super) field: Option<Field>,
     /// A passing note in the page's corner (`Ctrl-d`'s "bookmarked …").
     pub(super) note: Copied,
+    /// The draw owed for news that waits for the page's next frame (events.rs).
+    pub(super) late: Option<gpui::Task<()>>,
 }
 
 impl BrowserView {
@@ -80,6 +82,7 @@ impl BrowserView {
             ime: PageIme::default(),
             field: Some(Field::address("", false)),
             note: Copied::default(),
+            late: None,
         }
     }
 

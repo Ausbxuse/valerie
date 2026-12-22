@@ -1,6 +1,8 @@
 //! What the host reports, kept in the tab it is about: frames, address, title, icon, loading,
 //! find's count, script replies, and new tabs a page asks for (Ctrl-click: the system's browser).
 
+use std::time::Duration;
+
 use browser_wire::{Cmd, Event, Id, unhex};
 use gpui::{ClipboardItem, Context, Image, ImageFormat};
 
@@ -8,6 +10,19 @@ use super::host::Msg;
 use super::page::Page;
 use super::places::{Places, now_secs};
 use super::view::BrowserView;
+
+/// How long a new address, title, icon or loading state waits for the page's own frame.
+const WITH_FRAME: Duration = Duration::from_millis(100);
+
+/// The page reports these just before it paints what a key did (a list that keeps its place in
+/// the address does so on every `j`). Drawn at once, they put a frame or two in front of that one.
+fn can_wait(m: &Msg) -> bool {
+    use Event as E;
+    matches!(
+        m,
+        Msg::Event(E::Url { .. } | E::Title { .. } | E::Loading { .. } | E::Favicon { .. })
+    )
+}
 
 impl BrowserView {
     /// A new page in the host for `url`, its events routed into it (opened at the next paint
@@ -51,14 +66,27 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) {
         let mut msg = Some(msg);
+        let mut wait = true;
         while let Some(m) = msg.take().or_else(|| more.try_recv().ok()) {
+            wait &= can_wait(&m);
             match m {
                 Msg::Exited(why) => return self.stopped(why, cx),
                 Msg::Frame { image, .. } => self.page_mut(id).map(|p| p.frame = Some(image)),
                 Msg::Event(e) => self.on_event(id, e, cx),
             };
         }
-        cx.notify();
+        if !wait {
+            self.late = None;
+            cx.notify();
+        } else if self.late.is_none() {
+            self.late = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(WITH_FRAME).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.late = None;
+                    cx.notify();
+                });
+            }));
+        }
     }
 
     fn on_event(&mut self, id: Id, e: Event, cx: &mut Context<Self>) -> Option<()> {
@@ -176,4 +204,17 @@ fn open_in_player(url: &str) -> String {
         }
     }
     "no player found (mpv, xdg-open)".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_header_and_tabs_show_waits_for_a_frame() {
+        let (id, url) = (1, String::new());
+        assert!(can_wait(&Msg::Event(Event::Url { id, url })));
+        assert!(!can_wait(&Msg::Event(Event::Editable { id, on: true })));
+        assert!(!can_wait(&Msg::Exited(String::new())));
+    }
 }
