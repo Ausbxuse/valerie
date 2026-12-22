@@ -35,6 +35,11 @@ document.addEventListener('focusin',rep,true);document.addEventListener('focusou
     )
 }
 
+/// Link hints and text selection on a page that keeps a hidden box focused for its own keys.
+pub(crate) fn keytrap_js() -> String {
+    format!("{}({});", include_str!("keytrap.js").trim_end(), wire::js_string(wire::REPLY))
+}
+
 // ---------------------------------------------------------------------------
 // commands (UI thread)
 

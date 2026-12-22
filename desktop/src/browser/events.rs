@@ -159,6 +159,8 @@ impl BrowserView {
             }
             "hints" if text != "more" && !text.starts_with("shown") => self.hints = false,
             "hints" if text == "shown:0" => self.hints = false,
+            // a key the page caught in a hidden box and has no use for
+            "unused" if !self.hints => self.show_hints(text == "F"),
             "gi" if text == "focus" => self.tab.editable = true,
             "ga" => {
                 let at = super::head::shown_url(&self.tab.url);

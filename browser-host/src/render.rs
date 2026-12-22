@@ -128,7 +128,15 @@ wrap_render_handler! {
         }
 
         fn on_virtual_keyboard_requested(&self, _browser: Option<&mut Browser>, input_mode: TextInputMode) {
-            emit(Event::Editable { id: self.h.id, on: input_mode != TextInputMode::NONE });
+            if input_mode != TextInputMode::NONE {
+                return emit(Event::Editable { id: self.h.id, on: true });
+            }
+            // nothing is focused, or a key trap is (keytrap.js): only the page can tell
+            with_host(self.h.id, |b, _, _| {
+                if let Some(f) = b.main_frame() {
+                    f.execute_java_script(Some(&"window.__vtrap&&window.__vtrap();".into()), Some(&"valerie://keytrap".into()), 0);
+                }
+            });
         }
     }
 }

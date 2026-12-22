@@ -24,6 +24,7 @@ browser-host/src/cmds.rs           Commands run on CEF's UI thread: open, resize
 browser-host/src/dmabuf.rs         The zero-copy (dmabuf) path: the side socket, reading frames back, the fallback watchdog.
 browser-host/src/handlers.rs       CEF's display, load, life-span and find handlers, favicons, and the client tying them together.
 browser-host/src/inbox.rs          Input from valerie: commands read on a thread, queued, and run on CEF's UI thread.
+browser-host/src/keytrap.js        Runs in every page: link hints and text selection on one that keeps a hidden box focused for its own keys.
 browser-host/src/main.rs           valerie-browser, the browser columns' host process: CEF (Chromium, through cef-rs) does everything a browser does; this file only bridges its off-screen rendering and input to valerie's pipe protocol (`browser-wire`).
 browser-host/src/out.rs            Output to valerie: events in order, frames latest-wins per browser, written by one thread.
 browser-host/src/platform.rs       The display and GPU around the host: Wayland/X11 probing, iGPU pinning, hiding the dGPU.

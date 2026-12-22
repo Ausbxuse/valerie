@@ -146,10 +146,11 @@ wrap_load_handler! {
             });
         }
 
-        /// Every frame that loads gets the focus tracker (`Event::Editable`).
+        /// Every frame that loads gets the focus tracker (`Event::Editable`) and the key trap's script.
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _http_status_code: ::std::os::raw::c_int) {
             if let Some(f) = frame {
                 f.execute_java_script(Some(&focus_js().as_str().into()), Some(&"valerie://focus".into()), 0);
+                f.execute_java_script(Some(&keytrap_js().as_str().into()), Some(&"valerie://keytrap".into()), 0);
             }
         }
 

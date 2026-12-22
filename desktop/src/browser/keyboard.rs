@@ -150,10 +150,7 @@ impl BrowserView {
                 crate::clip::write(ClipboardItem::new_string(self.tab.url.clone()), cx);
                 self.note.say(format!("copied {}", self.tab.url));
             }
-            Vim::Hints { new } => {
-                self.hints = true;
-                self.js(scripts::hints_js(new));
-            }
+            Vim::Hints { new } => self.show_hints(new),
             Vim::Find => self.open_field(Field::find()),
             Vim::FindNext { forward } => self.find(forward, true),
             Vim::TabNext | Vim::TabPrev | Vim::TabGo(_) => self.tab_key(v, cx),
@@ -178,6 +175,11 @@ impl BrowserView {
         let (url, title) = (&self.tab.url, &self.tab.title);
         let on = Bookmarks::get(cx).toggle(url, title, now_secs());
         self.note.say(toggled_note(on, url, title));
+    }
+
+    pub(super) fn show_hints(&mut self, new: bool) {
+        self.hints = true;
+        self.js(scripts::hints_js(new));
     }
 
     pub(super) fn end_hints(&mut self) {
