@@ -120,7 +120,7 @@ pub(crate) fn run_cmd(c: Cmd) {
             };
             // opaque white under pages that paint no background (CEF's OSR default
             // is transparent, which would show valerie's glass through them)
-            let settings = BrowserSettings { windowless_frame_rate: MAX_FPS, background_color: 0xFFFF_FFFF, ..Default::default() };
+            let settings = BrowserSettings { windowless_frame_rate: max_fps(), background_color: 0xFFFF_FFFF, ..Default::default() };
             let url = wire::normalize_url(&url);
             match browser_host_create_browser_sync(
                 Some(&info),
@@ -174,10 +174,14 @@ pub(crate) fn run_page_cmd(c: Cmd) {
         Cmd::Close { id } => with_host(id, |_, host, _| host.close_browser(1)),
         Cmd::Focus { id, on } => with_host(id, |_, host, _| host.set_focus(on as _)),
         Cmd::Hidden { id, hidden } => with_host(id, |_, host, _| host.was_hidden(hidden as _)),
-        Cmd::Rate { id, fps } => with_host(id, |_, host, _| host.set_windowless_frame_rate(fps.clamp(1, MAX_FPS as u32) as _)),
+        Cmd::Rate { id, fps } => with_host(id, |_, host, _| host.set_windowless_frame_rate(fps.clamp(1, max_fps() as u32) as _)),
         c => run_input_cmd(c),
     }
 }
+
+/// "Replace nothing" for input-method text (`CefRange::InvalidRange`). CEF drops the whole call,
+/// without an error, when the range is null.
+const NO_RANGE: Range = Range { from: u32::MAX, to: u32::MAX };
 
 /// Keys, mouse, wheel and input-method text.
 pub(crate) fn run_input_cmd(c: Cmd) {
@@ -224,13 +228,13 @@ pub(crate) fn run_input_cmd(c: Cmd) {
                 host.send_mouse_wheel_event(Some(&mouse_event(r(x), r(y), mods)), r(dx), r(dy))
             })
         }
-        Cmd::Commit { id, text } => with_host(id, |_, host, _| host.ime_commit_text(Some(&text.as_str().into()), None, 0)),
+        Cmd::Commit { id, text } => with_host(id, |_, host, _| host.ime_commit_text(Some(&text.as_str().into()), Some(&NO_RANGE), 0)),
         Cmd::Preedit { id, text, cursor } => with_host(id, |_, host, _| {
             if text.is_empty() {
                 host.ime_cancel_composition();
             } else {
                 let sel = Range { from: cursor, to: cursor };
-                host.ime_set_composition(Some(&text.as_str().into()), Some(&[]), None, Some(&sel));
+                host.ime_set_composition(Some(&text.as_str().into()), Some(&[]), Some(&NO_RANGE), Some(&sel));
             }
         }),
         c => run_other_cmd(c),
