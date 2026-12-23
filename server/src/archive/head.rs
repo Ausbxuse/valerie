@@ -7,6 +7,8 @@ use std::path::Path;
 use serde_json::Value;
 use valerie_proto::past::Past;
 
+use crate::agents::transcript::unspoken;
+
 const PROMPT_MAX: usize = 400;
 
 /// What a transcript's entries said of it so far.
@@ -38,7 +40,7 @@ impl Head {
             "user" | "assistant" => self.messages += 1,
             _ => self.titles.see(kind, v),
         }
-        if kind == "user" && self.prompt.is_empty() && v["isMeta"] != Value::Bool(true) {
+        if kind == "user" && self.prompt.is_empty() && !unspoken(v) {
             self.prompt = prompt(&v["message"]["content"]);
         }
     }

@@ -5,6 +5,7 @@ use super::*;
 const PROMPT: &str =
     r#"{"type":"user","promptSource":"typed","message":{"role":"user","content":"héllo"}}"#;
 const META: &str = r#"{"type":"user","isMeta":true,"message":{"content":"caveat"}}"#;
+const SUMMARY: &str = r#"{"type":"user","isVisibleInTranscriptOnly":true,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation"}}"#;
 const TAG: &str = r#"{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}"#;
 const REPLY: &str = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"pong"}]}}"#;
 const TOOL: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls\nwc","description":"List files"}}]}}"#;
@@ -29,6 +30,7 @@ fn lines_become_entries() {
     let check = [
         (PROMPT, vec![said(Role::User, "héllo")]),
         (META, vec![]),
+        (SUMMARY, vec![]),
         (TAG, vec![]),
         (REPLY, vec![said(Role::Assistant, "pong")]),
         (TOOL, vec![Entry::Said(tools::call(&listed()))]),

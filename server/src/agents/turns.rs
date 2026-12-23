@@ -40,7 +40,7 @@ fn gap(a: Option<i64>, b: Option<i64>) -> Option<u64> {
 fn prompt(line: &Value) -> bool {
     let content = &line["message"]["content"];
     let stopped = |t: &str| t.starts_with("[Request interrupted by user");
-    if line["isMeta"] == true || line["isCompactSummary"] == true {
+    if super::transcript::unspoken(line) {
         return false;
     }
     if let Some(text) = content.as_str() {

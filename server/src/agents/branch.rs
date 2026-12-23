@@ -166,6 +166,10 @@ mod tests {
         let mut every = Tail::default();
         let all = words(every.feed(bytes));
         assert!(all.contains(&"first question".to_owned()), "{all:?}");
+        assert!(
+            !all.iter().any(|w| w.starts_with("This session")),
+            "{all:?}"
+        );
         assert_eq!(words(Tail::whole(bytes).1), all);
     }
 }

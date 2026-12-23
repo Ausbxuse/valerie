@@ -93,7 +93,7 @@ impl Tail {
         if line["isSidechain"] == true {
             return;
         }
-        let user = line["type"] == "user" && line["isMeta"] != true;
+        let user = line["type"] == "user" && !unspoken(line);
         let content = &line["message"]["content"];
         let result = content
             .as_array()
@@ -118,7 +118,7 @@ impl Tail {
     /// end of a turn.
     fn entries(&mut self, line: &Value) -> Vec<Entry> {
         match line["type"].as_str() {
-            Some("user") if line["isMeta"] != true => blocks(Role::User, self.turns.user(line)),
+            Some("user") if !unspoken(line) => blocks(Role::User, self.turns.user(line)),
             Some("assistant") => {
                 let tokens = self.turns.assistant(line).map(Entry::Tokens);
                 let mut said = blocks(Role::Assistant, line);
@@ -153,6 +153,12 @@ impl Tail {
             _ => Vec::new(),
         }
     }
+}
+
+/// A user line Claude Code wrote itself: a caveat, or the summary a compaction starts from
+/// (which carries `isCompactSummary` alone, without `isMeta`).
+pub fn unspoken(line: &Value) -> bool {
+    line["isMeta"] == true || line["isCompactSummary"] == true
 }
 
 /// The JSON lines completed by `bytes`, appended to what `partial` held back; an unfinished
