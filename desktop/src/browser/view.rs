@@ -197,16 +197,20 @@ impl BrowserView {
         let b = self.bounds.get().size;
         let dev = |l: Pixels| (f32::from(l) * scale).round() as u32;
         let stale = super::edge::stale(&frame, dev(b.width), dev(b.height));
+        // The sheet clips to its box, not to its round corners: what reaches them is rounded here.
+        let r = px(crate::theme::size::SHEET_RADIUS());
         let pic = img(frame.clone()).absolute().top_0().left_0();
-        let ground = div().absolute().size_full();
+        let ground = div().absolute().size_full().rounded_b(r);
         match stale {
-            None => ground
-                .bg(gpui::white())
-                .child(pic.size_full().object_fit(ObjectFit::Cover)),
+            None => ground.child(pic.size_full().object_fit(ObjectFit::Cover).rounded_b(r)),
             Some((k, bg)) => {
                 let s = frame.size(0);
                 let side = |d: i32| px(d as f32 * k / scale);
-                let pic = pic.w(side(s.width.0)).h(side(s.height.0));
+                let (w, h) = (side(s.width.0), side(s.height.0));
+                let foot = h + r > b.height;
+                let pic = (pic.w(w).h(h))
+                    .when(foot, |p| p.rounded_bl(r))
+                    .when(foot && w + r > b.width, |p| p.rounded_br(r));
                 ground.bg(bg).child(pic.object_fit(ObjectFit::Fill))
             }
         }
